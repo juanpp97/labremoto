@@ -7,15 +7,20 @@ sequenceDiagram
 
     F->>B: POST /inclinar angulo=10
     B->>BA: com3 ang 10.0
-    BA-->>B: Base lista
-    B-->>F: 200 Base Inclinada
+    B-->>F: 202 en_curso
+    BA-->>B: Posicionando base … Base lista
+    F->>B: GET /estado-base
+    B-->>F: completada
     F->>B: GET /iniciar
     B->>BA: com1
     B->>MO: com1
+    B-->>F: 202 en_curso
     Note right of BA: suelta el móvil
     MO-->>B: 200 muestras del acelerómetro
     BA-->>B: 4 tiempos de barrera
-    Note over B: integra aceleración → velocidad → posición<br/>espera 5 s dentro del io_lock
-    B-->>F: 200 Experimento realizado con éxito
+    Note over B: integra aceleración → velocidad → posición
+    BA-->>B: Exp Terminado … Reiniciando Exp … Exp Reiniciado
+    F->>B: GET /estado-base
+    B-->>F: completada
     F->>B: GET /resultados/grafica-aceleracion
     B-->>F: image/png

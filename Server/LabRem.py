@@ -168,6 +168,30 @@ def enviarAnguloCin(angulo):
         raise AnguloInvalidoError("Ángulo Inválido")
     return enviarComandoBM(topic_comandos_cin, "com3 ang {}".format(Ang), 10,target='Base lista')
 
+# --- Modo asincrónico (lo usa hardware/operations.py) ---
+# Publican el comando y vuelven enseguida; el servidor sigue el movimiento con com5.
+
+# validarAngulo:
+# Devuelve el angulo como float. Lanza ValueError si no es un numero y
+# AnguloInvalidoError si esta fuera de rango (0 a 15).
+def validarAngulo(angulo):
+    ang = float(angulo)
+    if ang > 15 or ang < 0:
+        raise AnguloInvalidoError("Ángulo Inválido")
+    return ang
+
+# enviarInclinacion:
+# Publica com3 sin esperar. Guarda el angulo en Ang (lo usan las graficas).
+def enviarInclinacion(angulo):
+    global Ang
+    Ang = validarAngulo(angulo)
+    client.publish(topic_comandos_cin, "com3 ang {}".format(Ang))
+
+# enviarComando:
+# Publica un comando sin esperar respuesta (com1, com4, ...).
+def enviarComando(mensaje):
+    client.publish(topic_comandos_cin, mensaje)
+
 # GraficarDatos:
 # Toma los datos de la variable GV.tiempo_c y los grafica. Devuelve la grafica del espacio
 # recorrido por el movil en funcion de los sensores de la base

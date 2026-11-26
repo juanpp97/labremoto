@@ -91,6 +91,7 @@ El código está organizado en capas. La lógica que decide **quién puede opera
 | `hardware/controller.py` | `HardwareController`: único punto de acceso físico; `io_lock` y verificación de época. |
 | `hardware/labrem_driver.py` | `LabRemDriver`: `safe_state` real sobre `LabRem`. |
 | `hardware/routes.py` | Endpoints de hardware y cámara. Recibe el módulo `LabRem` por inyección. |
+| `hardware/camera.py` | `CameraHub`: único dueño de la webcam; comparte el último frame entre streams. |
 | `hardware/fake.py` | Doble de prueba del driver. |
 | `LabRem.py` | Módulo heredado: cliente MQTT, comandos, recepción de mediciones, procesamiento numérico y gráficos (matplotlib). |
 
@@ -117,6 +118,8 @@ Hay **un único proceso** (gunicorn con un worker). El estado del lease vive en 
 | `lease-safe-state-retry` | Solo en `FAULT` | Reintenta `safe_state` con backoff exponencial (2 s → 30 s). |
 | `lease-history` | Si el historial está activo | Escribe el historial en MySQL y reintenta si la base falla. |
 | `paho-mqtt` | Siempre | Loop de red MQTT; sus callbacks actualizan las variables globales de `LabRem`. |
+| `op-<operación>` | Mientras se mueve la base | Sigue una operación asincrónica (`inclinar`, `iniciar`, `reiniciar`) consultando `com5` cada 1 s, con el `io_lock` tomado. No usa hilos de gunicorn. |
+| `camera` | Mientras haya streams de video | Único lector de la webcam (ver [6.8](#68-cámara)). |
 
 ### 3.4 Ciclo de vida de un comando
 
@@ -128,6 +131,7 @@ Ejemplo: el usuario inclina la rampa a 10°.
 - La validación del paso 2 **cuenta como heartbeat**: quien envía comandos está presente.
 - La re-verificación de la época **dentro** del `io_lock` (paso 5) impide que un comando encolado se ejecute después de que la sesión terminó.
 - El `LeaseManager` nunca mantiene su lock durante la operación física.
+- El request responde `202` apenas se publica el comando. El movimiento lo sigue un hilo propio y el cliente consulta el avance en `GET /estado-base` (ver [6.7](#67-rutas-de-hardware)).
 
 ### 3.5 Arranque
 
@@ -302,7 +306,7 @@ El constructor recibe el hardware (cualquier objeto con `safe_state()`), el relo
 | Lock | Protege | Se mantiene durante |
 |---|---|---|
 | `LeaseManager._lock` | Estado del lease: estado, tokens, usuario, época, plazos, último motivo. | Microsegundos; **nunca** durante una operación física. |
-| `HardwareController._io_lock` | El acceso físico: comandos, gráficos y `safe_state`. | Lo que dura la operación (hasta ~15 s un comando). |
+| `HardwareController._io_lock` | El acceso físico: comandos, gráficos y `safe_state`. | Lo que dura la operación: un gráfico, o un movimiento completo de la base (hasta ~45 s). |
 | `HistoryRecorder._lock` | Registros de auditoría pendientes. | Microsegundos; **nunca** durante la escritura a la base. |
 
 ### 5.2 Orden de adquisición
@@ -347,7 +351,7 @@ Detalles de `HardwareController.run`:
 - `is_current` considera vencido un lease cuyo plazo pasó, aunque el watchdog todavía no lo haya procesado.
 - `safe_state` espera el `io_lock` como máximo **60 s**. Si no lo obtiene, falla y el recurso pasa a `FAULT`.
 
-El comando en vuelo se **espera, no se aborta**: los comandos MQTT no pueden interrumpirse a mitad. Por eso la espera del experimento (5 s tras soltar el móvil) va dentro de la operación protegida, y el reset no puede mover la rampa mientras el móvil está bajando.
+Un movimiento en curso **no se interrumpe**: los comandos MQTT no pueden abortarse a mitad. Cuando la sesión termina, el hilo que sigue la operación lo detecta en la siguiente consulta (≤ 1 s), deja de seguirla y libera el `io_lock`. `safe_state` entra entonces, pero **espera a que la base vuelva a un estado "lista"** antes de enviar `com4` (ver [6.5](#65-safe_state)): el reset no puede mover la rampa mientras el móvil está bajando.
 
 ### 5.5 Invariantes
 
@@ -401,7 +405,7 @@ La conexión se establece al arrancar (`connect` + `loop_start`, keepalive 60 s)
 | `com2` | Envía telemetría. | — |
 | `com3 ang X` | Inclina la rampa a X grados (0 a 15). | `/inclinar` |
 | `com4` | Reinicia: rampa a 0°. | `/reiniciar`, `safe_state` |
-| `com5` | Consulta el estado (responde por `baseInfo`). | Antes y durante cada comando |
+| `com5` | Consulta el estado (responde por `baseInfo`). | Antes de cada comando y cada 1 s mientras dura |
 | `com6` | Reset completo de los microcontroladores. | Respaldo de `safe_state` |
 | `com7` | *Deep sleep* del móvil (no hay forma remota de despertarlo). | No se usa |
 
@@ -418,12 +422,14 @@ Borde verde: la base acepta comandos. Borde ámbar: estado transitorio, la base 
 |---|---|
 | `consultarEstado(target=0)` | Publica `com5`, espera 0,2 s y compara el estado. Con `target=0` acepta cualquier estado "lista"; con un `target` concreto, solo ese. |
 | `enviarComandoBM(topic, msg, timeout, target=0)` | Si la base no está lista devuelve `0` sin enviar. Si lo está, publica y consulta repetidamente hasta alcanzar `target` (devuelve `1`) o agotar `timeout` (**lanza** `TimeOutError`). |
-| `enviarAnguloCin(angulo)` | Valida 0 ≤ ángulo ≤ 15 (`AnguloInvalidoError`; un valor no numérico lanza `ValueError`) y envía `com3`, esperando `Base lista` 10 s. |
-| `iniExp()` / `reinExp()` | `com1` / `com4`, timeout 10 s. |
+| `validarAngulo(angulo)` | Devuelve el ángulo como `float`. Fuera de 0 a 15 lanza `AnguloInvalidoError`; un valor no numérico, `ValueError`. |
+| `enviarInclinacion(angulo)` | Valida, guarda el ángulo en `Ang` (lo usa el gráfico de aceleración) y publica `com3` **sin esperar**. |
+| `enviarComando(msg)` | Publica `com1`, `com4`, etc. **sin esperar**. |
+| `enviarAnguloCin(angulo)` / `iniExp()` / `reinExp()` | Versiones bloqueantes con timeout fijo de 10 s. Las rutas ya no las usan. |
 | `hardReset()` | Publica `com6` sin esperar respuesta. |
 | `GraficarDatos*()` | Generadores que producen un PNG con las mediciones globales. |
 
-Con `target=0`, `enviarComandoBM` acepta cualquier estado "lista", incluido el que la base tenía **antes** de procesar el comando. Por eso `safe_state` pide explícitamente `Exp Reiniciado`. En `/iniciar` esto hace que `iniExp()` retorne casi de inmediato; la espera de 5 s posterior es la que realmente cubre el experimento.
+Con `target=0`, `enviarComandoBM` acepta cualquier estado "lista", incluido el que la base tenía **antes** de procesar el comando. Por eso `safe_state` pide explícitamente `Exp Reiniciado`, y las operaciones asincrónicas exigen además ver un estado intermedio (ver [6.7](#67-rutas-de-hardware)).
 
 ### 6.4 `HardwareController`
 
@@ -442,7 +448,7 @@ Con `target=0`, `enviarComandoBM` acepta cualquier estado "lista", incluido el q
 ![Secuencia de safe_state](docs/diagrams/16-safe-state.svg)
 
 
-- Cada intento espera hasta 30 s a que la base esté lista y luego envía `com4`, esperando hasta 10 s el estado `Exp Reiniciado`. Tras `com6` se esperan hasta 20 s a que los micros vuelvan a `ESPERANDO COMANDO`.
+- Cada intento espera hasta 45 s a que la base esté lista y luego envía `com4`, esperando hasta 45 s el estado `Exp Reiniciado`. A unos 2 s por grado, bajar desde 15° lleva unos 30 s: con un límite menor, un reset desde un ángulo alto se tomaría como falla y dispararía `com6` sin necesidad. Tras `com6` se esperan hasta 20 s a que los micros vuelvan a `ESPERANDO COMANDO`.
 - La espera previa existe porque el reset puede llegar con la base a mitad de una maniobra, y en ese estado rechaza comandos.
 - Si la base ya está en `Exp Reiniciado`, el intento no envía nada.
 - **Tiempos:** en el caso normal tarda unos segundos. En el peor caso (espera del `io_lock`, ambos intentos y el reset de micros) supera el minuto y medio. Por eso nunca se ejecuta dentro de un request.
@@ -473,23 +479,49 @@ Los gráficos se generan a partir de las **últimas mediciones globales**: no se
 
 Todas usan `@lease_required` y ejecutan su acceso físico mediante `HardwareController.run`.
 
-| Ruta | Operación protegida | Particularidad |
+| Ruta | Operación protegida | Termina cuando |
 |---|---|---|
-| `POST /inclinar` | Consulta de estado + envío del ángulo, en una sola operación. | Ángulo inválido → `400 E02`. |
-| `GET /iniciar` | `iniExp()` más la espera de 5 s. | El reset no puede mover la rampa durante el experimento. |
-| `GET /reiniciar` | `reinExp()`. | — |
+| `POST /inclinar` | Consulta de estado + `com3` + seguimiento. | `Base lista`. |
+| `GET /iniciar` | Consulta de estado + `com1` + seguimiento. | `Exp Reiniciado`: tras el experimento la rampa vuelve sola a 0°. |
+| `GET /reiniciar` | Consulta de estado + `com4` + seguimiento. | `Exp Reiniciado`. |
 | Gráficos | Generación completa del PNG. | El generador se consume dentro de la operación; si no, correría fuera del `io_lock`. |
+
+**Operaciones asincrónicas** (`hardware/operations.py`, `OperationRunner`). Un movimiento puede tardar 30 s o más, así que los tres comandos no esperan la confirmación dentro del request:
+
+1. El request valida el ángulo y arranca la operación en un hilo propio, que toma el `io_lock` con `HardwareController.run` (fencing por época).
+2. Dentro del lock se consulta el estado. Si la base no está lista, el request responde `400 E01` y no queda rastro de la operación.
+3. Se publica el comando y el request responde `202` con la estimación.
+4. El hilo consulta `com5` cada 1 s (`BASE_POLL_S`) y guarda la fase. Termina como `completada`, `timeout` (límite = estimado × 1,5 + 10 s), `cancelada` (terminó el lease) o `error`.
+5. `GET /estado-base` solo lee lo guardado: **nunca** publica `com5`, así que la frecuencia de consulta del cliente no afecta a la base.
+
+Mientras una operación está en curso, los demás comandos y los gráficos responden `409 E04`.
+
+**Respuesta vieja.** La respuesta a un `com5` anterior al comando puede traer justo el estado objetivo (por ejemplo `Base lista` antes de volver a inclinar). Por eso una operación se da por `completada` solo si, además de ver el estado objetivo, antes vio un estado intermedio o ya pasaron 2 s.
+
+**Estimación.** El firmware no informa el ángulo real; solo la fase es un dato medido. El avance se estima con `BASE_SEGUNDOS_POR_GRADO` (2 s por defecto):
+
+- estimado = 3 s + espera + segundos por grado × |destino − origen|, donde la espera es 6 s en `iniciar` (el experimento antes de que la rampa baje) y 0 en el resto.
+- El origen es el último ángulo confirmado en la sesión. Al empezar una sesión es 0°, porque `safe_state` dejó la rampa en 0°. Tras un `timeout` o una cancelación es desconocido (`null`), y la siguiente operación se planifica para el peor caso, 15°.
+- `progreso` crece con el tiempo y se detiene en 0,95 hasta que la base confirma; recién ahí pasa a 1. Si se supera el estimado, `demorado` es `true`.
+- `angulo_estimado` es una interpolación lineal en el tiempo; es solo para mostrar.
 
 ### 6.8 Cámara
 
 La webcam es local, independiente del MQTT: no usa el `io_lock`, pero está ligada al lease.
+
+`/dev/video0` admite un solo lector a la vez. Si cada stream abriera la cámara, una recarga o una salida y reentrada rápida (con el stream anterior todavía abierto) fallaría con «recurso en uso». Por eso la cámara tiene un único dueño, `CameraHub`:
+
+- Un hilo de captura abre el dispositivo y publica el último frame; los streams solo leen ese frame.
+- El hilo arranca con el primer espectador y cierra el dispositivo cuando no queda ninguno durante 3 s. La gracia evita cerrar y reabrir en una recarga.
+- Si un espectador llega mientras el hilo se está cerrando, espera a que el dispositivo se libere antes de reabrirlo.
+- Si la cámara falla al abrir o deja de entregar frames, el hilo reintenta cada 2 s mientras haya espectadores.
 
 ![Stream de la cámara](docs/diagrams/18-camara.svg)
 
 
 - Formato `multipart/x-mixed-replace; boundary=frame` con partes WEBP de 400×350 px.
 - Headers `Cache-Control: no-store` y `X-Accel-Buffering: no`.
-- El reader de la cámara se cierra siempre, ya sea porque terminó la sesión o porque el cliente cortó.
+- Cada stream termina cuando termina la sesión o cuando el cliente corta; el dispositivo se cierra cuando no queda ningún stream.
 - Cada stream ocupa un hilo de gunicorn mientras está abierto.
 - El paso del stream por el proxy de Apache ya se verificó con la versión anterior del servidor.
 
@@ -519,6 +551,7 @@ La webcam es local, independiente del MQTT: no usa el `io_lock`, pero está liga
 | `POST` | `/inclinar` | Lease | Inclina la rampa. |
 | `GET` | `/iniciar` | Lease | Ejecuta el experimento. |
 | `GET` | `/reiniciar` | Lease | Rampa a 0°. |
+| `GET` | `/estado-base` | Lease | Avance de la operación en curso y último estado conocido. |
 | `GET` | `/grafica-sensores` y `/resultados/grafica-*` | Lease | Gráficos. |
 | `GET` | `/camera?t=` | Stream token | Video en vivo. |
 | `POST` | `/admin/resource/force-release` | JWT admin | Libera o fuerza un reintento en `FAULT`. |
@@ -613,21 +646,47 @@ Todos con código `401`.
 
 Todos requieren `X-Lease-Token`, **cuentan como heartbeat** y responden `401 {"error": "lease_invalid", "reason": ...}` si el lease no es válido o terminó mientras el comando esperaba. Un JWT no alcanza.
 
-**`POST /inclinar`** — Formulario con `angulo` (0 a 15; si se omite, 0).
+**`POST /inclinar`** (formulario con `angulo`, 0 a 15; si se omite, 0), **`GET /iniciar`** y **`GET /reiniciar`** — asincrónicos.
 
 | Código | Cuerpo | Cuándo |
 |---|---|---|
-| `200` | `{"msg": "Base Inclinada"}` | Posición confirmada. |
-| `400` | `{"msg": "Ángulo Inválido", "code": "E02"}` | Fuera de rango o no numérico. |
-| `400` | `{"msg": "Error al enviar comando", "code": "E01"}` | La base no estaba lista. |
-| `400` | `{"msg": "Error al enviar comando"}` | La base rechazó el comando. |
-| `504` | `{"msg": "Tiempo de espera agotado", "code": "E03"}` | Sin confirmación en 10 s. |
+| `202` | Estado de la operación, igual que `/estado-base`. | Comando publicado; la base empieza a moverse. |
+| `400` | `{"msg": "Ángulo Inválido", "code": "E02"}` | Solo `/inclinar`: fuera de rango o no numérico. |
+| `400` | `{"msg": "La base no está lista", "code": "E01"}` | La base estaba en un estado transitorio. |
+| `409` | `{"msg": "Hay una operación en curso", "code": "E04"}` | Todavía se está moviendo por un comando anterior. |
 
-**`GET /iniciar`** — `200 {"msg": "Experimento realizado con éxito"}` · `400 E01` · `504 E03`.
+**`GET /estado-base`** — Lee el último estado guardado; no habla con la base. Pensado para consultarse cada 1 s mientras `resultado` sea `en_curso`.
 
-**`GET /reiniciar`** — `200 {"msg": "Reiniciado correctamente"}` · `400 {"msg": "Ha ocurrido un error", "code": "E01"}` · `504 E03`.
+```json
+{
+  "operacion": "inclinar",
+  "resultado": "en_curso",
+  "fase": "Posicionando base",
+  "fase_hace_s": 0.4,
+  "desde": 0.0,
+  "hasta": 10.0,
+  "angulo_estimado": 4.6,
+  "progreso": 0.4,
+  "transcurrido_s": 9.2,
+  "estimado_s": 23.0,
+  "restante_s": 13.8,
+  "demorado": false,
+  "mensaje": null
+}
+```
 
-**Gráficos** — `200 image/png`. `500` si todavía no hay mediciones válidas (antes del primer experimento).
+| Campo | Significado |
+|---|---|
+| `operacion` | `inclinar`, `iniciar`, `reiniciar`, o `null` si en esta sesión no hubo ninguna. Sin operación, la respuesta trae solo `operacion`, `resultado`, `fase`, `fase_hace_s`, `angulo_estimado` y `mensaje`. |
+| `resultado` | `en_curso`, `completada`, `timeout`, `cancelada` o `error`. |
+| `fase` | Último estado que informó la base por `com5` (dato real). `fase_hace_s`: antigüedad de ese dato. |
+| `desde` / `hasta` | Ángulo de partida (`null` si se desconoce) y de destino. |
+| `angulo_estimado`, `progreso`, `restante_s`, `demorado` | Estimación por tiempo (ver [6.7](#67-rutas-de-hardware)). |
+| `mensaje` | Texto para el usuario en `timeout`, `cancelada` o `error`. |
+
+Una sesión nueva no ve la operación de la sesión anterior.
+
+**Gráficos** — `200 image/png`. `409 E04` mientras se mueve la base. `500` si todavía no hay mediciones válidas (antes del primer experimento).
 
 **`GET /camera?t=<stream_token>`** — `200` stream. `401` si el ticket falta, es inválido, es el lease token o el lease terminó.
 
@@ -679,17 +738,17 @@ Requieren un JWT de un usuario con `role = 'admin'`. El rol se consulta en la ba
 
 | HTTP | Identificador | Significado |
 |---|---|---|
-| `400` | `E01` | La base no está lista o rechazó el comando. |
+| `400` | `E01` | La base no está lista. |
 | `400` | `E02` | Ángulo inválido. |
 | `401` | `E00` | Usuario inexistente en el login. |
 | `401` | `F00` · `F01` · `F02` | JWT ausente · vencido · inválido. |
 | `401` | `lease_invalid` + `reason` | Lease ausente, inválido o terminado. |
 | `403` | `forbidden` | Se requiere rol admin. |
 | `404` | `history_disabled` | Historial no configurado. |
+| `409` | `E04` | Hay una operación de la base en curso. |
 | `423` | `resource_busy` | Ocupado o reseteando. Incluye `Retry-After`. |
 | `503` | `resource_fault` | Hardware en falla. |
 | `503` | `history_unavailable` | No se pudo leer el historial. |
-| `504` | `E03` | La base no respondió a tiempo. |
 
 ### 7.9 Valores de `reason`
 
@@ -710,6 +769,7 @@ JWT=$(curl -s -X POST $BASE/ -H 'Content-Type: application/json' -d '{"username"
 TOKEN=$(curl -s -X POST $BASE/resource/acquire -H "Authorization: Bearer $JWT" | jq -r .lease_token)
 
 curl -s -X POST $BASE/inclinar -H "X-Lease-Token: $TOKEN" -d angulo=10
+curl -s $BASE/estado-base -H "X-Lease-Token: $TOKEN"   # repetir hasta resultado != en_curso
 curl -s $BASE/iniciar -H "X-Lease-Token: $TOKEN"
 curl -s $BASE/resultados/grafica-aceleracion -H "X-Lease-Token: $TOKEN" -o aceleracion.png
 curl -s -X POST $BASE/resource/heartbeat -H "X-Lease-Token: $TOKEN"
@@ -838,12 +898,14 @@ SELECT username, acquired_at, ended_at, end_reason, safe_state_ms
 | `LOG_LEVEL` | `INFO` | Nivel de log. |
 | `LOG_FORMAT` | `json` | `json` o `text`. |
 | `CORS_ORIGINS` | `*` | Orígenes permitidos, separados por comas. |
+| `BASE_SEGUNDOS_POR_GRADO` | `2.0` | Velocidad de la rampa para estimar el avance y el límite de espera. |
+| `BASE_POLL_S` | `1.0` | Intervalo de consulta `com5` mientras se mueve la base. |
 | `GUNICORN_BIND` | `0.0.0.0:80` | Dirección de escucha. |
 | `GUNICORN_THREADS` | `6` | Hilos del worker. |
 | `GUNICORN_LOGLEVEL` | `info` | Log de gunicorn. |
 | `GUNICORN_ACCESSLOG` | apagado | `1` activa el access log con la IP real (`X-Forwarded-For`). |
 
-`Server/.env.example` lista todas. **Valores fijos en el código:** `workers = 1`, `graceful_timeout = 120 s`, estimación de `RESETTING` 10 s, espera máxima del `io_lock` en `safe_state` 60 s, tiempos del driver 30/10/20 s, historial 1000 pendientes con backoff 5-60 s, broker `10.42.0.1:1883`.
+`Server/.env.example` lista todas. **Valores fijos en el código:** `workers = 1`, `graceful_timeout = 120 s`, estimación de `RESETTING` 10 s, espera máxima del `io_lock` en `safe_state` 60 s, tiempos del driver 45/45/20 s, historial 1000 pendientes con backoff 5-60 s, broker `10.42.0.1:1883`.
 
 ### 9.3 gunicorn
 
@@ -945,7 +1007,7 @@ Si `lease_history` no existe, el servidor funciona igual: el historial queda en 
 
 ### 10.1 Estrategia
 
-La suite (`tests/`, **189 pruebas**, unos 4 s) verifica el comportamiento **sin hardware, sin red, sin MySQL y sin esperar tiempo real**. Lo hace reemplazando cada dependencia externa por un doble de prueba:
+La suite (`tests/`, **212 pruebas**, unos 4 s) verifica el comportamiento **sin hardware, sin red, sin MySQL y sin esperar tiempo real**. Lo hace reemplazando cada dependencia externa por un doble de prueba:
 
 | Dependencia | Doble |
 |---|---|
@@ -972,13 +1034,14 @@ python -m pytest -q
 | `unit/test_async_reset.py` | 9 | Con hilos reales: ninguna terminación espera al hardware; `stop()` espera un reset en curso y es idempotente. |
 | `unit/test_hardware_fencing.py` | 12 | Fencing, la carrera comando contra expiración, comandos encolados, timeout del `io_lock`. |
 | `unit/test_labrem_driver.py` | 8 | Secuencia de `safe_state`, respaldo con `com6`, idempotencia. |
+| `unit/test_operations.py` | 10 | Estimación: segundos por grado, espera del experimento, peor caso con ángulo desconocido, tope de 0,95, demora. |
 | `unit/test_history.py` | 9 | Ciclo del registro, base caída y recuperación, límite de memoria, huérfanos, `record` que no bloquea. |
 | `unit/test_process_lock.py` | 7 | Segundo proceso rechazado, liberación, guard desactivado. |
 | `unit/test_logging_config.py` | 5 | JSON válido, campos de las transiciones. |
 | `unit/test_gunicorn_conf.py` | 3 | `workers == 1` aunque se intente cambiar; defaults. |
 | `unit/test_settings.py` | 2 | Defaults y lectura del entorno. |
 | `api/test_lease_api.py` | 30 | Contrato de `/resource/*` y `force-release`: códigos, cuerpos, `Retry-After`, `reason`, release por header, JSON y `text/plain`. |
-| `api/test_hardware_routes.py` | 34 | Cada endpoint exige lease; `E01`/`E02`/`E03`; gráficos; fencing por HTTP; cámara. |
+| `api/test_hardware_routes.py` | 47 | Cada endpoint exige lease; `E01`/`E02`/`E04`; seguimiento asincrónico hasta la confirmación, timeout, respuesta vieja, estimación, `/estado-base` sin `com5`; gráficos; cancelación al terminar el lease; cámara (un solo dueño del dispositivo, reconexión, reintento). |
 | `api/test_history_sql.py` | 10 | Store sobre SQLite, endpoint de historial, una base caída no afecta al laboratorio. |
 | `api/test_async_release_and_health.py` | 7 | `release` inmediato con el hardware ocupado; `/healthz`. |
 | `api/test_app_smoke.py` | 8 | `app.py` real: login, lease, hardware, rol desde la base, endpoints viejos eliminados, historial, lock de proceso. |
@@ -1067,12 +1130,13 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 - **Dos pestañas, una sesión:** consecuencia del re-acquire idempotente.
 - **Estimaciones aproximadas:** en `LOCKED` el tiempo es una cota superior; en `RESETTING` es una estimación fija de 10 s.
 - **Gráficos antes del primer experimento:** responden `500`.
+- **Ángulo estimado, no medido:** el firmware no informa el ángulo; el avance de la rampa es una estimación por tiempo.
 - **Historial volátil:** se pierde si el proceso muere mientras la base está caída.
 
 ### 12.4 Deuda heredada de `LabRem.py`
 
 - Estado global compartido con el hilo MQTT, sin sincronizar con el `io_lock`.
-- `iniExp()` retorna antes de tiempo (acepta cualquier estado "lista"); la espera fija de 5 s cubre el experimento.
+- Las funciones bloqueantes (`enviarAnguloCin`, `iniExp`, `reinExp`) tienen un timeout fijo de 10 s, insuficiente para ángulos altos. Ya no se usan desde las rutas.
 - Cada consulta de estado publica `com5` y duerme 0,2 s.
 - Broker y posición de los sensores fijos en el código.
 - `app_local.py` conserva el mecanismo anterior y no se mantiene.

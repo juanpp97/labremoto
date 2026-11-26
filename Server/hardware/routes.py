@@ -1,13 +1,9 @@
-import io
-import time
-
 from flask import Blueprint, Response, current_app, jsonify, request
-from PIL import Image
 
 from lease.flask_api import lease_required
 
-EXPERIMENT_WAIT_S = 5.0
-_NOT_READY = object()
+from .camera import CameraHub
+from .operations import BaseNotReady, OperationBusy, OperationRunner
 
 
 def _default_reader_factory():
@@ -20,71 +16,74 @@ def create_hardware_blueprint(
     lr,
     camera_reader_factory=None,
     frame_rate=30,
-    experiment_wait=EXPERIMENT_WAIT_S,
+    camera_idle_timeout=3.0,
+    operations=None,
 ):
     """Rutas que operan el hardware. `lr` es el módulo LabRem (o un fake en tests).
 
     Todo acceso físico pasa por HardwareController.run (fencing por epoch).
+    inclinar/iniciar/reiniciar son asincrónicos: responden 202 apenas se publica el
+    comando y el avance se consulta en GET /estado-base (ver hardware/operations.py).
     La cámara es otro dispositivo (webcam, no MQTT): se autoriza con el
-    stream_token del lease y no pasa por el io_lock.
+    stream_token del lease y no pasa por el io_lock. Un único CameraHub abre el
+    dispositivo y lo comparte entre streams.
     """
     bp = Blueprint("hardware", __name__)
-    reader_factory = camera_reader_factory or _default_reader_factory
+    camera_hub = CameraHub(
+        camera_reader_factory or _default_reader_factory, idle_timeout=camera_idle_timeout
+    )
+    ops = operations or OperationRunner(lr)
+
+    def _hardware():
+        return current_app.extensions["lease_hardware"]
+
+    def _busy():
+        return jsonify(msg="Hay una operación en curso", code="E04"), 409
 
     def _run(lease, op):
-        return current_app.extensions["lease_hardware"].run(lease, op)
+        if ops.busy():
+            return _busy()
+        return _hardware().run(lease, op)
+
+    def _start(lease, make_plan):
+        manager = current_app.extensions["lease_manager"]
+        epoch = lease.epoch
+        try:
+            ops.start(
+                _hardware().run, lease, lambda: manager.is_current(epoch), make_plan(epoch)
+            )
+        except OperationBusy:
+            return _busy()
+        except BaseNotReady:
+            return jsonify(msg="La base no está lista", code="E01"), 400
+        return jsonify(ops.snapshot(epoch)), 202
 
     @bp.post("/inclinar")
     @lease_required
     def inclinar(lease):
-        angulo = request.form.get("angulo", 0)
-
-        def op():
-            if not lr.consultarEstado():
-                return _NOT_READY
-            return lr.enviarAnguloCin(angulo)
-
         try:
-            res = _run(lease, op)
+            angulo = lr.validarAngulo(request.form.get("angulo", 0))
         except lr.AnguloInvalidoError as e:
             return jsonify(msg=str(e), code="E02"), 400
-        except ValueError:
+        except (TypeError, ValueError):
             return jsonify(msg="Ángulo Inválido", code="E02"), 400
-        except lr.TimeOutError as e:
-            return jsonify(msg=str(e), code="E03"), 504
-        if res is _NOT_READY:
-            return jsonify(msg="Error al enviar comando", code="E01"), 400
-        if res:
-            return jsonify(msg="Base Inclinada"), 200
-        return jsonify(msg="Error al enviar comando"), 400
+        return _start(lease, lambda epoch: ops.plan_inclinar(epoch, angulo))
 
     @bp.get("/iniciar")
     @lease_required
     def iniciar(lease):
-        def op():
-            res = lr.iniExp()
-            # La espera va dentro del op: safe_state no puede interrumpir el experimento.
-            time.sleep(experiment_wait)
-            return res
-
-        try:
-            res = _run(lease, op)
-        except lr.TimeOutError as e:
-            return jsonify(msg=str(e), code="E03"), 504
-        if res:
-            return jsonify(msg="Experimento realizado con éxito")
-        return jsonify(msg="Error al enviar comando", code="E01"), 400
+        return _start(lease, ops.plan_iniciar)
 
     @bp.get("/reiniciar")
     @lease_required
     def reiniciar(lease):
-        try:
-            res = _run(lease, lr.reinExp)
-        except lr.TimeOutError as e:
-            return jsonify(msg=str(e), code="E03"), 504
-        if res:
-            return jsonify(msg="Reiniciado correctamente")
-        return jsonify(msg="Ha ocurrido un error", code="E01"), 400
+        return _start(lease, ops.plan_reiniciar)
+
+    @bp.get("/estado-base")
+    @lease_required
+    def estado_base(lease):
+        # Solo lee el último estado conocido: no publica com5.
+        return jsonify(ops.snapshot(lease.epoch))
 
     def _add_graph(rule, endpoint, func_name):
         @lease_required
@@ -92,6 +91,8 @@ def create_hardware_blueprint(
             # Los gráficos son generadores: se materializan dentro del op para que
             # corran bajo el io_lock y con el lease verificado.
             data = _run(lease, lambda: b"".join(getattr(lr, func_name)()))
+            if not isinstance(data, bytes):
+                return data  # 409: hay una operación en curso
             return Response(data, mimetype="image/png")
 
         bp.add_url_rule(rule, endpoint, view)
@@ -106,29 +107,12 @@ def create_hardware_blueprint(
         manager = current_app.extensions["lease_manager"]
         epoch = manager.validate_stream(request.args.get("t"))
 
-        def generate():
-            reader = reader_factory()
-            try:
-                for frame in reader:
-                    if not manager.is_current(epoch):
-                        return
-                    output = io.BytesIO()
-                    Image.fromarray(frame).resize((400, 350)).save(output, format="WEBP")
-                    yield (
-                        b"--frame\r\nContent-Type: image/webp\r\n\r\n"
-                        + output.getvalue()
-                        + b"\r\n"
-                    )
-                    time.sleep(1 / frame_rate)
-            finally:
-                close = getattr(reader, "close", None)
-                if close is not None:
-                    close()
-
         return Response(
-            generate(),
+            camera_hub.stream(lambda: manager.is_current(epoch), frame_rate),
             mimetype="multipart/x-mixed-replace; boundary=frame",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
+    bp.camera_hub = camera_hub  # para inspección en tests
+    bp.operations = ops
     return bp

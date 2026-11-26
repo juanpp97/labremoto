@@ -1,4 +1,5 @@
 import threading
+import time
 
 import pytest
 
@@ -68,12 +69,29 @@ def test_jwt_alone_is_not_enough_for_hardware(env):
     assert env.lr.calls == []
 
 
-# ----------------------------------------------------------------- inclinar
-def test_inclinar_ok(env):
+# --------------------------------------------------- comandos asincrónicos
+def estado(env, grant):
+    r = call(env, "get", "/estado-base", grant)
+    assert r.status_code == 200
+    return r.get_json()
+
+
+def wait_result(env, grant, timeout=3.0):
+    assert wait_until(lambda: estado(env, grant)["resultado"] != "en_curso", timeout)
+    return estado(env, grant)
+
+
+def test_inclinar_responds_202_and_server_tracks_until_base_lista(env):
     grant = env.acquire()
     r = call(env, "post", "/inclinar", grant, data={"angulo": "10"})
-    assert r.status_code == 200
-    assert r.get_json() == {"msg": "Base Inclinada"}
+    assert r.status_code == 202
+    body = r.get_json()
+    assert body["operacion"] == "inclinar"
+    assert (body["desde"], body["hasta"]) == (0.0, 10.0)
+    final = wait_result(env, grant)
+    assert final["resultado"] == "completada"
+    assert final["fase"] == "Base lista"
+    assert (final["progreso"], final["angulo_estimado"], final["restante_s"]) == (1.0, 10.0, 0.0)
     assert env.lr.calls == ["ang 10.0"]
 
 
@@ -87,54 +105,115 @@ def test_inclinar_invalid_angle_is_400_e02(env, value):
     assert env.lr.calls == []
 
 
-def test_inclinar_timeout_is_504_e03_with_string_msg(env):
-    env.lr.outcome = "timeout"
-    grant = env.acquire()
-    r = call(env, "post", "/inclinar", grant, data={"angulo": "5"})
-    assert r.status_code == 504
-    assert r.get_json() == {"msg": "Tiempo de espera agotado", "code": "E03"}
-
-
-def test_inclinar_base_not_ready_is_400_e01(env):
+@pytest.mark.parametrize(
+    "method,path", [("post", "/inclinar"), ("get", "/iniciar"), ("get", "/reiniciar")]
+)
+def test_command_with_base_not_ready_is_400_e01(env, method, path):
     env.lr.estado_base = "Iniciando Exp..."
     grant = env.acquire()
-    r = call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    r = call(env, method, path, grant, data={"angulo": "5"})
     assert r.status_code == 400
-    assert r.get_json() == {"msg": "Error al enviar comando", "code": "E01"}
+    assert r.get_json() == {"msg": "La base no está lista", "code": "E01"}
     assert env.lr.calls == []
+    assert estado(env, grant)["operacion"] is None  # el intento fallido no deja rastro
 
 
-def test_inclinar_command_rejected_is_400(env):
-    env.lr.outcome = "fail"
+@pytest.mark.parametrize("path,command", [("/iniciar", "com1"), ("/reiniciar", "com4")])
+def test_iniciar_and_reiniciar_track_until_ramp_is_back_at_zero(env, path, command):
     grant = env.acquire()
-    r = call(env, "post", "/inclinar", grant, data={"angulo": "5"})
-    assert r.status_code == 400
-    assert r.get_json() == {"msg": "Error al enviar comando"}
+    call(env, "post", "/inclinar", grant, data={"angulo": "8"})
+    wait_result(env, grant)
+    r = call(env, "get", path, grant)
+    assert r.status_code == 202
+    assert (r.get_json()["desde"], r.get_json()["hasta"]) == (8.0, 0.0)
+    final = wait_result(env, grant)
+    assert (final["operacion"], final["resultado"]) == (path[1:], "completada")
+    assert final["fase"] == "Exp Reiniciado"
+    assert final["angulo_estimado"] == 0.0
+    assert env.lr.calls == ["ang 8.0", command]
 
 
-# ---------------------------------------------------------- iniciar/reiniciar
-@pytest.mark.parametrize(
-    "path,command,ok_msg,fail",
-    [
-        ("/iniciar", "com1", "Experimento realizado con éxito", {"msg": "Error al enviar comando", "code": "E01"}),
-        ("/reiniciar", "com4", "Reiniciado correctamente", {"msg": "Ha ocurrido un error", "code": "E01"}),
-    ],
-)
-def test_iniciar_and_reiniciar_outcomes(env, path, command, ok_msg, fail):
+def test_commands_and_graphs_are_409_while_an_operation_is_running(env):
+    env.lr.gate = threading.Event()  # la base queda "en movimiento"
     grant = env.acquire()
-    r = call(env, "get", path, grant)
-    assert (r.status_code, r.get_json()) == (200, {"msg": ok_msg})
-    assert env.lr.calls == [command]
+    assert call(env, "post", "/inclinar", grant, data={"angulo": "5"}).status_code == 202
+    for method, path in [
+        ("post", "/inclinar"), ("get", "/iniciar"), ("get", "/reiniciar"), ("get", "/grafica-sensores"),
+    ]:
+        r = call(env, method, path, grant, data={"angulo": "3"})
+        assert (r.status_code, r.get_json()["code"]) == (409, "E04"), path
+    assert estado(env, grant)["resultado"] == "en_curso"
+    env.lr.gate.set()
+    assert wait_result(env, grant)["resultado"] == "completada"
+    assert env.lr.calls == ["ang 5.0"]
 
-    env.lr.outcome = "fail"
-    r = call(env, "get", path, grant)
-    assert (r.status_code, r.get_json()) == (400, fail)
 
-    env.lr.outcome = "timeout"
-    r = call(env, "get", path, grant)
-    assert r.status_code == 504
-    assert r.get_json()["code"] == "E03"
-    assert isinstance(r.get_json()["msg"], str)
+def test_estado_base_never_talks_to_the_base(env):
+    grant = env.acquire()
+    before = env.lr.com5
+    for _ in range(5):
+        body = estado(env, grant)
+    assert body == {
+        "operacion": None, "resultado": None, "fase": None, "fase_hace_s": None,
+        "angulo_estimado": 0.0, "mensaje": None,
+    }
+    assert env.lr.com5 == before
+
+
+def test_estado_base_requires_a_lease(env):
+    assert env.client.get("/estado-base").status_code == 401
+
+
+def test_operation_times_out_when_the_base_never_confirms(built):
+    env = built(operations_options={
+        "segundos_por_grado": 0.0, "margen_s": 0.01, "margen_limite_s": 0.05,
+        "confirmacion_min_s": 60.0,
+    })
+    env.lr.gate = threading.Event()  # el estado se queda en "Base lista" (respuesta vieja)
+    grant = env.acquire()
+    assert call(env, "post", "/inclinar", grant, data={"angulo": "5"}).status_code == 202
+    final = wait_result(env, grant)
+    assert final["resultado"] == "timeout"
+    assert isinstance(final["mensaje"], str)
+    assert final["angulo_estimado"] is None  # tras un timeout el ángulo es desconocido
+    # Se puede volver a operar; sin ángulo conocido se planifica para el peor caso.
+    env.lr.gate, env.lr.pending = None, []
+    r = call(env, "get", "/reiniciar", grant)
+    assert r.status_code == 202
+    assert r.get_json()["desde"] is None
+
+
+def test_stale_target_state_needs_min_time_before_confirming(built):
+    env = built(operations_options={"confirmacion_min_s": 0.1})
+    env.lr.estado_base = "Exp Reiniciado"
+    env.lr.scripts["com4"] = []  # ya está en 0: el firmware no pasa por estados intermedios
+    grant = env.acquire()
+    t0 = time.monotonic()
+    assert call(env, "get", "/reiniciar", grant).status_code == 202
+    assert wait_result(env, grant)["resultado"] == "completada"
+    assert time.monotonic() - t0 >= 0.1
+
+
+def test_estimate_uses_seconds_per_degree_and_last_known_angle(built):
+    env = built(operations_options={"segundos_por_grado": 2.0, "margen_s": 3.0})
+    grant = env.acquire()
+    body = call(env, "post", "/inclinar", grant, data={"angulo": "10"}).get_json()
+    assert body["estimado_s"] == 23.0  # 3 s + 2 s/grado x 10 grados
+    wait_result(env, grant)
+    body = call(env, "post", "/inclinar", grant, data={"angulo": "4"}).get_json()
+    assert (body["desde"], body["estimado_s"]) == (10.0, 15.0)
+
+
+def test_new_lease_starts_from_zero_and_does_not_see_previous_operation(env):
+    first = env.acquire("alice")
+    call(env, "post", "/inclinar", first, data={"angulo": "9"})
+    wait_result(env, first)
+    env.client.post("/resource/release", headers=lease_headers(first))
+    second = env.acquire("bob")
+    assert estado(env, second)["operacion"] is None
+    assert estado(env, second)["angulo_estimado"] == 0.0  # safe_state dejó la base en 0
+    body = call(env, "post", "/inclinar", second, data={"angulo": "3"}).get_json()
+    assert body["desde"] == 0.0
 
 
 # ------------------------------------------------------------------ gráficos
@@ -156,40 +235,40 @@ def test_graphs_return_materialized_png(env, path, tag):
 
 
 # ---------------------------------------------------------- fencing por HTTP
-def test_inflight_command_blocks_safe_state_and_next_request_is_revoked(built):
+def test_lease_end_cancels_tracking_then_safe_state_runs(built):
     env = built()
-    env.lr.gate = threading.Event()
+    env.lr.gate = threading.Event()  # la base queda "en movimiento"
     grant = env.acquire()
-    results = {}
+    assert call(env, "get", "/iniciar", grant).status_code == 202
+    assert env.ops.busy()
 
-    def long_request():
-        results["iniciar"] = env.app.test_client().get("/iniciar", headers=lease_headers(grant))
+    r = env.client.post("/admin/resource/force-release", headers=env.jwt("admin"))
+    assert r.status_code == 200
+    # El seguimiento se corta, libera el io_lock y recién ahí corre safe_state.
+    assert wait_until(lambda: not env.ops.busy())
+    assert env.ops._op.resultado == "cancelada"
+    assert wait_until(lambda: env.manager.status().state is LeaseState.FREE)
+    assert env.driver.safe_state_calls == 2
 
-    t1 = threading.Thread(target=long_request)
-    t1.start()
-    assert env.lr.entered.wait(2)
-
-    admin = threading.Thread(
-        target=lambda: env.app.test_client().post(
-            "/admin/resource/force-release", headers=env.jwt("admin")
-        )
-    )
-    admin.start()
-    assert wait_until(lambda: env.manager.status().state is LeaseState.RESETTING)
-
-    # Mientras el comando sigue en vuelo, safe_state no pudo entrar al hardware.
-    assert env.driver.safe_state_calls == 1  # solo el de arranque
     r = call(env, "get", "/reiniciar", grant)
     assert r.status_code == 401
     assert r.get_json()["reason"] == "forced"
     assert env.lr.calls == ["com1"]  # el comando posterior jamás se ejecutó
 
-    env.lr.gate.set()
-    t1.join(3)
-    admin.join(3)
-    assert results["iniciar"].status_code == 200  # el comando en vuelo terminó normalmente
-    assert env.manager.status().state is LeaseState.FREE
-    assert env.driver.safe_state_calls == 2
+
+def test_command_is_not_published_after_the_lease_ended(env):
+    grant = env.acquire()
+    env.client.post("/resource/release", headers=lease_headers(grant))
+    assert call(env, "get", "/iniciar", grant).status_code == 401
+    assert env.lr.calls == []
+
+
+def test_publish_failure_does_not_leave_an_operation_running(env):
+    grant = env.acquire()
+    env.lr.publish_error = RuntimeError("broker caído")
+    assert call(env, "get", "/iniciar", grant).status_code == 500
+    assert not env.ops.busy()
+    assert estado(env, grant)["operacion"] is None
 
 
 # -------------------------------------------------------------------- cámara
@@ -235,7 +314,8 @@ def test_camera_stops_when_lease_ends_and_closes_reader(built):
     env.client.post("/resource/release", headers=lease_headers(grant))
     with pytest.raises(StopIteration):
         next(stream)
-    assert readers[0].closed is True
+    assert wait_until(lambda: readers[0].closed)
+    assert wait_until(lambda: not env.camera.is_running())
 
 
 def test_camera_closes_reader_when_client_disconnects(built):
@@ -250,10 +330,94 @@ def test_camera_closes_reader_when_client_disconnects(built):
     r = env.client.get(f"/camera?t={grant['stream_token']}", buffered=False)
     next(iter(r.response))
     r.close()  # el cliente corta la conexión
-    assert readers[0].closed is True
+    assert wait_until(lambda: readers[0].closed)
+    assert env.camera.viewers == 0
 
 
 def test_camera_stream_token_dies_with_the_lease(env):
     grant = env.acquire()
     env.client.post("/resource/release", headers=lease_headers(grant))
     assert env.client.get(f"/camera?t={grant['stream_token']}").status_code == 401
+
+
+class BusyDevice:
+    """Simula /dev/video0: abrirlo con otro reader abierto falla como en el hardware real."""
+
+    def __init__(self):
+        self.readers = []
+        self.busy_errors = 0
+
+    def __call__(self):
+        if any(not r.closed for r in self.readers):
+            self.busy_errors += 1
+            raise OSError("Device or resource busy")
+        self.readers.append(FakeReader())
+        return self.readers[-1]
+
+
+def _open_stream(env, grant):
+    r = env.client.get(f"/camera?t={grant['stream_token']}", buffered=False)
+    stream = iter(r.response)
+    assert next(stream).startswith(b"--frame")
+    return r, stream
+
+
+def test_camera_two_streams_share_a_single_device(built):
+    device = BusyDevice()
+    env = built(reader_factory=device)
+    grant = env.acquire()
+    r1, s1 = _open_stream(env, grant)
+    r2, s2 = _open_stream(env, grant)  # p. ej. recarga con el stream anterior abierto
+    next(s1)
+    next(s2)
+    assert len(device.readers) == 1
+    assert device.busy_errors == 0
+    assert env.camera.viewers == 2
+    r1.close()
+    r2.close()
+    assert wait_until(lambda: device.readers[0].closed)
+
+
+def test_camera_reconnect_waits_for_the_device_to_be_released(built):
+    device = BusyDevice()
+    env = built(reader_factory=device)
+    grant = env.acquire()
+    for _ in range(5):  # salir y volver a entrar enseguida, varias veces
+        r, _stream = _open_stream(env, grant)
+        r.close()
+    assert device.busy_errors == 0
+    assert wait_until(lambda: all(rd.closed for rd in device.readers))
+
+
+def test_camera_works_for_the_next_lease_after_release(built):
+    device = BusyDevice()
+    env = built(reader_factory=device)
+    first = env.acquire("alice")
+    r, stream = _open_stream(env, first)
+    env.client.post("/resource/release", headers=lease_headers(first))
+    with pytest.raises(StopIteration):
+        next(stream)
+    r.close()
+    assert wait_until(lambda: env.manager.status().state is LeaseState.FREE)
+    second = env.acquire("bob")
+    r2, _ = _open_stream(env, second)  # recibe frames (reutiliza o reabre el dispositivo)
+    r2.close()
+    assert device.busy_errors == 0
+    assert wait_until(lambda: all(rd.closed for rd in device.readers))
+
+
+def test_camera_retries_when_the_device_fails_to_open(built):
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("Device or resource busy")
+        return FakeReader()
+
+    env = built(reader_factory=flaky)
+    env.camera._retry_wait = 0.01
+    grant = env.acquire()
+    r, _ = _open_stream(env, grant)
+    r.close()
+    assert len(attempts) >= 2

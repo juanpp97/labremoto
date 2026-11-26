@@ -24,8 +24,9 @@ class LabRemDriver:
     def __init__(
         self,
         lr,
-        ready_wait: float = 30.0,
-        command_timeout: float = 10.0,
+        # Bajar de 15° a ~2 s/grado lleva ~30 s: los límites cubren el peor caso.
+        ready_wait: float = 45.0,
+        command_timeout: float = 45.0,
         reset_wait: float = 20.0,
         poll: float = 0.5,
         sleep: Callable[[float], None] = time.sleep,

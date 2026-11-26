@@ -20,6 +20,7 @@ def real_app(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_KEY", "smoke-test-secret-smoke-test-secret-01")
     monkeypatch.setenv("JWT_LIFETIME_S", "7200")
     monkeypatch.setenv("LEASE_LOCK_FILE", str(tmp_path / "lease.lock"))
+    monkeypatch.setenv("BASE_POLL_S", "0.001")
     # Las tablas se crean después del import: backoff corto para el primer intento fallido.
     monkeypatch.setattr(
         lease.wiring, "HistoryRecorder",
@@ -59,7 +60,11 @@ def test_app_wires_lease_hardware_and_login(real_app):
     grant = client.post("/resource/acquire", headers=jwt_h).get_json()
     lease_h = {"X-Lease-Token": grant["lease_token"]}
     r = client.post("/inclinar", headers=lease_h, data={"angulo": "5"})
-    assert r.status_code == 200
+    assert r.status_code == 202
+    assert wait_until(
+        lambda: client.get("/estado-base", headers=lease_h).get_json()["resultado"] == "completada",
+        timeout=5,
+    )
     assert client.post("/inclinar", headers=jwt_h, data={"angulo": "5"}).status_code == 401
 
     assert client.get("/resource/status").get_json()["state"] == "LOCKED"

@@ -45,8 +45,20 @@ class FakeLabRem:
         self.estado_base = STATE_BOOTED if self.boot_after_reset else "Reiniciando"
 
 
+# Secuencia de estados que reporta el firmware (com5) después de cada comando.
+STATE_SCRIPTS = {
+    "ang": ["Posicionando base", "Posicionando base", "Base lista"],
+    "com1": ["Iniciando Exp...", "Exp Terminado", "Reiniciando Exp", STATE_HOMED],
+    "com4": ["Reiniciando Exp", STATE_HOMED],
+}
+
+
 class RoutesLabRem(FakeLabRem):
-    """FakeLabRem con la API que usan las rutas HTTP (inclinar, iniciar, gráficos)."""
+    """FakeLabRem con la API asincrónica que usan las rutas HTTP.
+
+    Cada comando publicado carga la secuencia de STATE_SCRIPTS; cada com5 avanza un
+    paso. Con `gate` (Event) la base queda "en movimiento" hasta que se setee.
+    """
 
     class AnguloInvalidoError(Exception):
         pass
@@ -54,34 +66,43 @@ class RoutesLabRem(FakeLabRem):
     def __init__(self, state="Base lista"):
         super().__init__(state)
         self.calls = []
-        self.outcome = "ok"  # "ok" | "fail" (devuelve 0) | "timeout" (lanza TimeOutError)
-        self.gate = None  # Event: bloquea el comando "en vuelo" hasta que se setee
+        self.com5 = 0
+        self.scripts = {k: list(v) for k, v in STATE_SCRIPTS.items()}
+        self.pending = []
+        self.gate = None  # Event: la base no avanza de estado hasta que se setee
         self.entered = threading.Event()
         self.connected = False
+        self.Ang = 0
+        self.publish_error = None  # excepción a lanzar al publicar
 
     def conectar(self):  # equivale a LabRem.conectar() (broker MQTT)
         self.connected = True
 
-    def _command(self, name):
-        self.calls.append(name)
-        self.entered.set()
-        if self.gate is not None:
-            self.gate.wait(5)
-        if self.outcome == "timeout":
-            raise self.TimeOutError("Tiempo de espera agotado")
-        return 1 if self.outcome == "ok" else 0
+    def consultarEstado(self, target=0):
+        self.com5 += 1
+        if self.pending and (self.gate is None or self.gate.is_set()):
+            self.estado_base = self.pending.pop(0)
+        return super().consultarEstado(target)
 
-    def enviarAnguloCin(self, angulo):
+    def _publish(self, name, script):
+        if self.publish_error is not None:
+            raise self.publish_error
+        self.calls.append(name)
+        self.pending = list(self.scripts[script])
+        self.entered.set()
+
+    def validarAngulo(self, angulo):
         ang = float(angulo)
         if ang > 15 or ang < 0:
             raise self.AnguloInvalidoError("Ángulo Inválido")
-        return self._command(f"ang {ang}")
+        return ang
 
-    def iniExp(self):
-        return self._command("com1")
+    def enviarInclinacion(self, angulo):
+        self.Ang = self.validarAngulo(angulo)
+        self._publish(f"ang {self.Ang}", "ang")
 
-    def reinExp(self):
-        return self._command("com4")
+    def enviarComando(self, mensaje):
+        self._publish(mensaje, mensaje)
 
     def _png(self, tag):
         yield b"PNG-fake-"

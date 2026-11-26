@@ -2,6 +2,7 @@ sequenceDiagram
     participant I as img del frontend
     participant B as GET /camera?t=…
     participant M as LeaseManager
+    participant H as CameraHub
     participant V as Webcam
 
     I->>B: abre el stream
@@ -11,13 +12,22 @@ sequenceDiagram
         B-->>I: 401
     else ticket válido
         M-->>B: época
+        B->>H: alta de espectador
+        opt no hay hilo de captura
+            H->>V: abre el dispositivo (una sola vez)
+        end
         loop cada frame (~30 fps)
+            V-->>H: frame
+            H-->>B: último frame WEBP 400×350
             B->>M: is_current(época)
             alt sesión vigente
-                B-->>I: frame WEBP 400×350
-            else sesión terminada
-                B->>V: close()
+                B-->>I: frame
+            else sesión terminada o cliente cortó
+                B->>H: baja de espectador
                 B-->>I: fin del stream
             end
+        end
+        opt sin espectadores durante 3 s
+            H->>V: close()
         end
     end

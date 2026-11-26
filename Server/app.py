@@ -10,6 +10,7 @@ from flask_sqlalchemy import SQLAlchemy
 
 import LabRem as LR
 from hardware.labrem_driver import LabRemDriver
+from hardware.operations import OperationRunner
 from hardware.routes import create_hardware_blueprint
 from lease.logging_config import configure_logging
 from lease.settings import LeaseSettings
@@ -92,7 +93,13 @@ setup_resource(
         "LEASE_LOCK_FILE", default=os.path.join(tempfile.gettempdir(), "labrem-lease.lock")
     ),
 )
-app.register_blueprint(create_hardware_blueprint(LR))
+# El firmware no informa el ángulo: el avance se estima con los segundos por grado medidos.
+operations = OperationRunner(
+    LR,
+    segundos_por_grado=config("BASE_SEGUNDOS_POR_GRADO", default=2.0, cast=float),
+    poll=config("BASE_POLL_S", default=1.0, cast=float),
+)
+app.register_blueprint(create_hardware_blueprint(LR, operations=operations))
 
 if __name__ == '__main__':
     app.run(host='10.150.0.102', port=80)

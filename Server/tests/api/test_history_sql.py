@@ -179,7 +179,7 @@ def test_db_failure_never_affects_the_lease_flow(built):
     store.fail_orphans = True
     env = built(history_store=store)
     grant = env.acquire("alice")
-    assert env.client.post("/inclinar", headers=lease_headers(grant), data={"angulo": "5"}).status_code == 200
+    assert env.client.post("/inclinar", headers=lease_headers(grant), data={"angulo": "5"}).status_code == 202
     env.client.post("/resource/release", headers=lease_headers(grant))
     assert env.manager.status().state is LeaseState.FREE
     assert env.client.get("/resource/status").get_json()["available"] is True
