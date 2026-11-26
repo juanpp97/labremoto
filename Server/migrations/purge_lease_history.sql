@@ -5,7 +5,7 @@
 -- Ejemplo de script PHP para el cron (credenciales propias del servidor):
 --
 --   <?php
---   $db = new mysqli($host, $user, $pass, 'LRFICA');
+--   $db = new mysqli($host, $user, $pass, 'gestionUsuarios');
 --   $db->query("DELETE FROM lease_history WHERE acquired_at < UTC_TIMESTAMP() - INTERVAL 7 DAY");
 --   $db->close();
 

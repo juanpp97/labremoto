@@ -18,12 +18,15 @@ sequenceDiagram
         B-->>F: 503 resource_fault
     end
     F->>B: GET /camera?t=stream_token
-    loop cada heartbeat_every segundos
-        F->>B: POST /resource/heartbeat
-        B-->>F: 200 seconds_remaining
+    Note over F,B: en paralelo, cada heartbeat_every segundos:<br/>POST /resource/heartbeat → 200 seconds_remaining
+    F->>B: POST /inclinar · GET /iniciar · GET /reiniciar
+    B-->>F: 202 en_curso · estimado_s
+    loop cada 1 s mientras resultado = en_curso
+        F->>B: GET /estado-base
+        B-->>F: fase · progreso · resultado
     end
-    F->>B: POST /inclinar · GET /iniciar · GET /resultados/…
-    B-->>F: 200
+    F->>B: GET /grafica-sensores · GET /resultados/…
+    B-->>F: 200 image/png
     alt el usuario termina
         F->>B: POST /resource/release
         B-->>F: 200 released

@@ -4,6 +4,8 @@
 
 Este documento describe por completo el backend: qué problema resuelve, cómo está construido, cómo se comporta en cada situación, por qué se tomaron sus decisiones y cómo se opera. Está pensado para que un desarrollador entienda el sistema en detalle sin necesidad de leer el código.
 
+El contrato HTTP (endpoints, cuerpos, códigos y flujo del cliente) está en un documento aparte, [`api-reference.md`](api-reference.md), pensado para quien desarrolla el frontend.
+
 ---
 
 ## Índice
@@ -14,7 +16,7 @@ Este documento describe por completo el backend: qué problema resuelve, cómo e
 4. [Modelo de lease](#4-modelo-de-lease)
 5. [Concurrencia y fencing](#5-concurrencia-y-fencing)
 6. [Hardware](#6-hardware)
-7. [Referencia de la API](#7-referencia-de-la-api)
+7. [Interfaz HTTP](#7-interfaz-http)
 8. [Historial de leases](#8-historial-de-leases)
 9. [Configuración y despliegue](#9-configuración-y-despliegue)
 10. [Pruebas](#10-pruebas)
@@ -52,7 +54,7 @@ Como el hardware es uno solo, el problema central es la **exclusión mutua**. Un
 | Navegador | Interfaz del alumno: predicciones, control del experimento, video y resultados. | HTTP vía Apache (`/raspi/...`). |
 | Apache | Termina HTTPS y reenvía `/raspi` a la Raspberry. Reenvía los headers personalizados, incluido `X-Lease-Token`. | Proxy inverso. |
 | Sitio PHP | Autenticación institucional. El frontend lo consulta para obtener el usuario (DNI) antes de pedir el JWT. Un cron del mismo servidor purga el historial. | Ninguna directa. |
-| MySQL | Usuarios (con rol) e historial de sesiones. | SQLAlchemy (`mysql+pymysql`). |
+| MySQL (`gestionUsuarios`) | Usuarios, del sistema de gestión de usuarios (ajeno; solo lectura), e historial de sesiones (tabla propia). | SQLAlchemy (`mysql+pymysql`). |
 | Broker MQTT | Intermedia los mensajes entre la Raspberry y los microcontroladores. | `paho-mqtt`. |
 | Microcontroladores | Ejecutan los comandos físicos y publican estado y mediciones. | Vía broker. |
 | Webcam | Video en vivo del prototipo. | Lectura local (`imageio`). |
@@ -80,7 +82,8 @@ El código está organizado en capas. La lógica que decide **quién puede opera
 
 | Módulo | Responsabilidad |
 |---|---|
-| `app.py` | Punto de entrada. Lee la configuración, define los modelos (`User`, `TokenBlocklist`, `LeaseHistory`), el login y la verificación de rol, conecta MQTT y llama a `setup_resource`. |
+| `app.py` | Punto de entrada. Lee la configuración, crea la conexión a la base, el login, conecta MQTT y llama a `setup_resource`. |
+| `identity.py` | `UsuariosDirectory`: identidad de los usuarios. Lee `usuarios` (solo `dni` y `clase`) y nunca escribe. Es el único punto que conoce esa tabla: se reemplaza cuando la identidad pase al sistema unificado de CONFEDI. |
 | `lease/manager.py` | `LeaseManager`: estado del recurso, tokens, vencimientos, watchdog, reset, reintentos y eventos de auditoría. Lógica pura, sin Flask ni hardware. |
 | `lease/flask_api.py` | Endpoints del lease, del administrador y de salud; decorador `@lease_required`; traducción de errores de dominio a HTTP. |
 | `lease/wiring.py` | `setup_resource()`: crea y conecta controlador, manager e historial; registra los endpoints; arranca los hilos. |
@@ -91,6 +94,7 @@ El código está organizado en capas. La lógica que decide **quién puede opera
 | `hardware/controller.py` | `HardwareController`: único punto de acceso físico; `io_lock` y verificación de época. |
 | `hardware/labrem_driver.py` | `LabRemDriver`: `safe_state` real sobre `LabRem`. |
 | `hardware/routes.py` | Endpoints de hardware y cámara. Recibe el módulo `LabRem` por inyección. |
+| `hardware/operations.py` | `OperationRunner`: comandos asincrónicos de la base; seguimiento con `com5`, estimación de avance y estado para `/estado-base`. |
 | `hardware/camera.py` | `CameraHub`: único dueño de la webcam; comparte el último frame entre streams. |
 | `hardware/fake.py` | Doble de prueba del driver. |
 | `LabRem.py` | Módulo heredado: cliente MQTT, comandos, recepción de mediciones, procesamiento numérico y gráficos (matplotlib). |
@@ -228,7 +232,7 @@ Todos los plazos usan un **reloj monotónico**. La Raspberry no tiene reloj con 
 | Cuenta como heartbeat | No cuenta |
 |---|---|
 | `POST /resource/heartbeat` | El stream de `/camera` (puede quedar abierto en una pestaña abandonada) |
-| Cualquier request protegido con `@lease_required` (comandos y gráficos) | `GET /resource/status` |
+| Cualquier request protegido con `@lease_required` (comandos, `/estado-base` y gráficos) | `GET /resource/status` |
 | Un re-acquire del titular | |
 
 ### 4.6 Detección de vencimiento
@@ -527,256 +531,21 @@ La webcam es local, independiente del MQTT: no usa el `io_lock`, pero está liga
 
 ---
 
-## 7. Referencia de la API
+## 7. Interfaz HTTP
 
-### 7.1 Generalidades
+La referencia completa, con cuerpos, códigos, errores, valores de `reason` y ejemplos, está en **[`api-reference.md`](api-reference.md)**. Aquí solo el mapa de endpoints y su relación con los componentes.
 
-- **URL base en producción:** `https://labremotos.fica.unsl.edu.ar/raspi/`. Apache elimina el prefijo `/raspi` antes de reenviar.
-- **Formato:** JSON, salvo los gráficos (`image/png`) y la cámara (`multipart/x-mixed-replace`).
-- **CORS:** configurable con `CORS_ORIGINS` (default `*`). En producción frontend y API comparten dominio.
-
-| Esquema | Cómo se envía | Lo emite | Vida |
+| Grupo | Endpoints | Componente | Credencial |
 |---|---|---|---|
-| JWT (identidad) | `Authorization: Bearer <jwt>` | `POST /` | 1 h |
-| Lease token (acceso) | `X-Lease-Token: <token>` (en `release` también en el body) | `POST /resource/acquire` | Hasta 15 min |
-| Stream token (video) | `?t=<token>` | `POST /resource/acquire` | La del lease |
+| Login | `POST /` | `app.py` | — |
+| Lease | `POST /resource/acquire`, `/heartbeat`, `/release`; `GET /resource/status` | `lease/flask_api.py` → `LeaseManager` | JWT (acquire), lease token |
+| Base | `POST /inclinar`, `GET /iniciar`, `GET /reiniciar`, `GET /estado-base` | `hardware/routes.py` → `OperationRunner` → `HardwareController` | Lease token |
+| Resultados | `GET /grafica-sensores`, `GET /resultados/grafica-*` | `hardware/routes.py` → `HardwareController` | Lease token |
+| Cámara | `GET /camera?t=` | `hardware/routes.py` → `CameraHub` | Stream token |
+| Administración | `POST /admin/resource/force-release`, `GET /admin/resource/history` | `lease/flask_api.py` | JWT de un usuario con `clase = 'Administrador'` |
+| Salud | `GET /healthz` | `lease/flask_api.py` | — |
 
-| Método | Ruta | Auth | Propósito |
-|---|---|---|---|
-| `POST` | `/` | — | Login: obtiene el JWT. |
-| `POST` | `/resource/acquire` | JWT | Obtiene el lease. |
-| `POST` | `/resource/heartbeat` | Lease | Señal de vida y tiempo restante. |
-| `POST` | `/resource/release` | Lease | Termina la sesión. |
-| `GET` | `/resource/status` | — | Estado y disponibilidad. |
-| `POST` | `/inclinar` | Lease | Inclina la rampa. |
-| `GET` | `/iniciar` | Lease | Ejecuta el experimento. |
-| `GET` | `/reiniciar` | Lease | Rampa a 0°. |
-| `GET` | `/estado-base` | Lease | Avance de la operación en curso y último estado conocido. |
-| `GET` | `/grafica-sensores` y `/resultados/grafica-*` | Lease | Gráficos. |
-| `GET` | `/camera?t=` | Stream token | Video en vivo. |
-| `POST` | `/admin/resource/force-release` | JWT admin | Libera o fuerza un reintento en `FAULT`. |
-| `GET` | `/admin/resource/history` | JWT admin | Historial de sesiones. |
-| `GET` | `/healthz` | — | Salud del servicio. |
-
-### 7.2 Flujo de un cliente
-
-![Flujo de un cliente](docs/diagrams/19-flujo-del-cliente.svg)
-
-
-**Recomendaciones para el cliente:**
-
-1. Hacer heartbeat con el intervalo que indica el servidor (`heartbeat_every`), no con un valor fijo.
-2. Basar la cuenta regresiva en `seconds_remaining`.
-3. Al cerrar la pestaña (`pagehide`), liberar con `navigator.sendBeacon(url, JSON.stringify({lease_token}))`. `sendBeacon` no permite headers, por eso `release` acepta el token en el body, incluso como `text/plain`.
-4. Guardar el `lease_token` en `sessionStorage`. Si se pierde, volver a pedir el lease: el titular recupera el mismo.
-5. Mientras se espera, consultar `/resource/status` cada 30 a 60 s, o según `available_in_seconds`.
-6. Descargar los gráficos antes de liberar.
-7. Ante un `401`, mostrar un mensaje según `reason` (ver [7.9](#79-valores-de-reason)).
-
-### 7.3 Login
-
-**`POST /`** — Body JSON `{"username": "<DNI>"}`.
-
-| Código | Cuerpo | Cuándo |
-|---|---|---|
-| `200` | `{"token": "<jwt>"}` | El usuario existe. |
-| `401` | `{"msg": "Credenciales Incorrectas", "code": "E00"}` | No existe. |
-
-El backend no verifica contraseña: confía en que el frontend ya validó la sesión contra el sitio PHP (deuda conocida, ver [12.2](#122-seguridad)). El login no reserva el laboratorio.
-
-**Errores del JWT** (en cualquier endpoint que lo requiera):
-
-| Cuerpo | Causa |
-|---|---|
-| `{"msg": "No tienes permiso para acceder a esta url", "code": "F00"}` | Falta el header. |
-| `{"msg": "Ya no puedes acceder a esta url", "code": "F01"}` | JWT vencido. |
-| `{"msg": "Credenciales inválidas", "code": "F02"}` | JWT inválido. |
-| `{"msg": "Token has been revoked"}` | `jti` en `TokenBlocklist`. |
-
-Todos con código `401`.
-
-### 7.4 Lease
-
-**`POST /resource/acquire`** — Auth: JWT.
-
-```json
-{
-  "lease_token": "q3V0…",
-  "stream_token": "Zk9m…",
-  "expires_in": 900,
-  "heartbeat_every": 20,
-  "heartbeat_timeout": 75
-}
-```
-
-| Código | Cuerpo | Cuándo |
-|---|---|---|
-| `200` | Lo de arriba. `expires_in` es menor a 900 en un re-acquire. | Lease emitido o re-acquire del titular. |
-| `423` | `{"error": "resource_busy", "available_in_seconds": 642}` + header `Retry-After` | Otro titular (segundos hasta su límite) o `RESETTING` (10). |
-| `503` | `{"error": "resource_fault"}` | Hardware en `FAULT`. |
-
-**`POST /resource/heartbeat`** — Auth: `X-Lease-Token`.
-
-| Código | Cuerpo |
-|---|---|
-| `200` | `{"seconds_remaining": 583}` (siempre decrece) |
-| `401` | `{"error": "lease_invalid", "reason": "<motivo>"}` |
-
-**`POST /resource/release`** — Responde de inmediato; el reset continúa en segundo plano. Toma el token del header `X-Lease-Token`, o del body JSON `{"lease_token": ...}` con cualquier `Content-Type`, o del campo de formulario `lease_token`.
-
-| Código | Cuerpo |
-|---|---|
-| `200` | `{"status": "released"}` |
-| `401` | `{"error": "lease_invalid", "reason": "<motivo>"}`. Si el lease ya había vencido, informa ese motivo y el reset se dispara igual. |
-
-**`GET /resource/status`** — Sin autenticación; nunca revela quién usa el laboratorio.
-
-```json
-{"state": "LOCKED", "available": false, "available_in_seconds": 642}
-```
-
-| `state` | `available` | `available_in_seconds` |
-|---|---|---|
-| `FREE` | `true` | `0` |
-| `LOCKED` | `false` | Hasta el límite duro (cota superior) |
-| `RESETTING` | `false` | `10` (estimación) |
-| `FAULT` | `false` | `null` |
-
-### 7.5 Hardware
-
-Todos requieren `X-Lease-Token`, **cuentan como heartbeat** y responden `401 {"error": "lease_invalid", "reason": ...}` si el lease no es válido o terminó mientras el comando esperaba. Un JWT no alcanza.
-
-**`POST /inclinar`** (formulario con `angulo`, 0 a 15; si se omite, 0), **`GET /iniciar`** y **`GET /reiniciar`** — asincrónicos.
-
-| Código | Cuerpo | Cuándo |
-|---|---|---|
-| `202` | Estado de la operación, igual que `/estado-base`. | Comando publicado; la base empieza a moverse. |
-| `400` | `{"msg": "Ángulo Inválido", "code": "E02"}` | Solo `/inclinar`: fuera de rango o no numérico. |
-| `400` | `{"msg": "La base no está lista", "code": "E01"}` | La base estaba en un estado transitorio. |
-| `409` | `{"msg": "Hay una operación en curso", "code": "E04"}` | Todavía se está moviendo por un comando anterior. |
-
-**`GET /estado-base`** — Lee el último estado guardado; no habla con la base. Pensado para consultarse cada 1 s mientras `resultado` sea `en_curso`.
-
-```json
-{
-  "operacion": "inclinar",
-  "resultado": "en_curso",
-  "fase": "Posicionando base",
-  "fase_hace_s": 0.4,
-  "desde": 0.0,
-  "hasta": 10.0,
-  "angulo_estimado": 4.6,
-  "progreso": 0.4,
-  "transcurrido_s": 9.2,
-  "estimado_s": 23.0,
-  "restante_s": 13.8,
-  "demorado": false,
-  "mensaje": null
-}
-```
-
-| Campo | Significado |
-|---|---|
-| `operacion` | `inclinar`, `iniciar`, `reiniciar`, o `null` si en esta sesión no hubo ninguna. Sin operación, la respuesta trae solo `operacion`, `resultado`, `fase`, `fase_hace_s`, `angulo_estimado` y `mensaje`. |
-| `resultado` | `en_curso`, `completada`, `timeout`, `cancelada` o `error`. |
-| `fase` | Último estado que informó la base por `com5` (dato real). `fase_hace_s`: antigüedad de ese dato. |
-| `desde` / `hasta` | Ángulo de partida (`null` si se desconoce) y de destino. |
-| `angulo_estimado`, `progreso`, `restante_s`, `demorado` | Estimación por tiempo (ver [6.7](#67-rutas-de-hardware)). |
-| `mensaje` | Texto para el usuario en `timeout`, `cancelada` o `error`. |
-
-Una sesión nueva no ve la operación de la sesión anterior.
-
-**Gráficos** — `200 image/png`. `409 E04` mientras se mueve la base. `500` si todavía no hay mediciones válidas (antes del primer experimento).
-
-**`GET /camera?t=<stream_token>`** — `200` stream. `401` si el ticket falta, es inválido, es el lease token o el lease terminó.
-
-### 7.6 Administración
-
-Requieren un JWT de un usuario con `role = 'admin'`. El rol se consulta en la base en cada llamada.
-
-**`POST /admin/resource/force-release`**
-
-| Situación | Efecto | Respuesta |
-|---|---|---|
-| Lease activo | Lo termina (`forced`) y agenda `safe_state`. | `200 {"status": "forced"}` |
-| `FAULT` | Fuerza un reintento. | `200 {"status": "forced"}` |
-| `FREE` o `RESETTING` | Nada. | `200 {"status": "noop"}` |
-| Sin rol admin | — | `403 {"error": "forbidden"}` |
-
-**`GET /admin/resource/history?limit=50`** — Del más reciente al más antiguo; `limit` entre 1 y 500.
-
-```json
-{
-  "items": [{
-    "lease_id": "8f0c2c3e-6a1b-4e0e-9a51-0c7f5d2a9e11",
-    "username": "40722571",
-    "acquired_at": "2026-10-05T14:02:11.120394+00:00",
-    "ended_at": "2026-10-05T14:13:40.551203+00:00",
-    "end_reason": "released",
-    "safe_state_ok": true,
-    "safe_state_ms": 3120,
-    "persisted": true
-  }],
-  "pending_in_memory": 0,
-  "dropped": 0
-}
-```
-
-`persisted: false` indica que el registro todavía está solo en memoria. Errores: `403` sin rol, `404 {"error": "history_disabled"}` sin historial configurado, `503 {"error": "history_unavailable", "pending_in_memory": n}` si la base no responde.
-
-### 7.7 Salud
-
-**`GET /healthz`** — Sin autenticación.
-
-```json
-{"status": "ok", "lease_state": "LOCKED", "history": {"pending": 0, "dropped": 0}}
-```
-
-`200` si el servicio opera (`FREE`, `LOCKED` o `RESETTING`). `503` con `"status": "fault"` si el hardware está en `FAULT`.
-
-### 7.8 Catálogo de errores
-
-| HTTP | Identificador | Significado |
-|---|---|---|
-| `400` | `E01` | La base no está lista. |
-| `400` | `E02` | Ángulo inválido. |
-| `401` | `E00` | Usuario inexistente en el login. |
-| `401` | `F00` · `F01` · `F02` | JWT ausente · vencido · inválido. |
-| `401` | `lease_invalid` + `reason` | Lease ausente, inválido o terminado. |
-| `403` | `forbidden` | Se requiere rol admin. |
-| `404` | `history_disabled` | Historial no configurado. |
-| `409` | `E04` | Hay una operación de la base en curso. |
-| `423` | `resource_busy` | Ocupado o reseteando. Incluye `Retry-After`. |
-| `503` | `resource_fault` | Hardware en falla. |
-| `503` | `history_unavailable` | No se pudo leer el historial. |
-
-### 7.9 Valores de `reason`
-
-| `reason` | Mensaje sugerido |
-|---|---|
-| `released` | Finalizaste la sesión. |
-| `expired` | Se terminó el tiempo de la sesión. |
-| `heartbeat_timeout` | La sesión se cerró por inactividad o pérdida de conexión. |
-| `forced` | Un administrador finalizó la sesión. |
-| `server_shutdown` | El laboratorio se reinició. Volvé a ingresar. |
-| `unknown` | La sesión no es válida. Volvé a ingresar. |
-
-### 7.10 Ejemplos
-
-```bash
-BASE=https://labremotos.fica.unsl.edu.ar/raspi
-JWT=$(curl -s -X POST $BASE/ -H 'Content-Type: application/json' -d '{"username":"40722571"}' | jq -r .token)
-TOKEN=$(curl -s -X POST $BASE/resource/acquire -H "Authorization: Bearer $JWT" | jq -r .lease_token)
-
-curl -s -X POST $BASE/inclinar -H "X-Lease-Token: $TOKEN" -d angulo=10
-curl -s $BASE/estado-base -H "X-Lease-Token: $TOKEN"   # repetir hasta resultado != en_curso
-curl -s $BASE/iniciar -H "X-Lease-Token: $TOKEN"
-curl -s $BASE/resultados/grafica-aceleracion -H "X-Lease-Token: $TOKEN" -o aceleracion.png
-curl -s -X POST $BASE/resource/heartbeat -H "X-Lease-Token: $TOKEN"
-curl -s -X POST $BASE/resource/release -H 'Content-Type: text/plain' -d "{\"lease_token\":\"$TOKEN\"}"
-curl -s $BASE/resource/status
-curl -si $BASE/healthz
-```
+Las excepciones de dominio se traducen a HTTP en un solo lugar (`register_error_handlers`): `LeaseInvalid` y `LeaseRevoked` → `401` con `reason`; `ResourceBusy` → `423` con `Retry-After`; `ResourceFault` → `503`.
 
 ---
 
@@ -797,7 +566,7 @@ El historial registra **cada sesión**: quién la tuvo, cuándo empezó y termin
 
 ### 8.2 Modelo de datos
 
-Una fila por lease. La relación con `user` es lógica, sin clave foránea, para que el historial sobreviva a la baja de un usuario.
+Una fila por lease, en la base `gestionUsuarios`. La relación con `usuarios` es lógica (`username` = `dni`), sin clave foránea: `usuarios` es de otro sistema y no se modifica, y así el historial sobrevive a la baja de un usuario.
 
 ![Modelo de datos del historial](docs/diagrams/20-modelo-de-datos.svg)
 
@@ -886,7 +655,7 @@ SELECT username, acquired_at, ended_at, end_reason, safe_state_ms
 | Variable | Default | Descripción |
 |---|---|---|
 | `JWT_KEY` | **obligatoria** | Secreto de firma del JWT. |
-| `DATABASE_URI` | **obligatoria** | URI de SQLAlchemy, p. ej. `mysql+pymysql://usuario:clave@10.150.0.101:3306/LRFICA`. |
+| `DATABASE_URI` | **obligatoria** | URI de SQLAlchemy, p. ej. `mysql+pymysql://usuario:clave@10.150.0.101:3306/gestionUsuarios`. |
 | `JWT_LIFETIME_S` | `3600` | Vida del login (no de la sesión de laboratorio). |
 | `LEASE_DURATION_S` | `900` | Límite duro de la sesión. |
 | `HEARTBEAT_EVERY_S` | `20` | Intervalo de heartbeat. |
@@ -917,7 +686,7 @@ gunicorn -c gunicorn.conf.py app:app
 |---|---|---|
 | `workers` | `1` | Estado en memoria. Reforzado por el lock de proceso. |
 | `worker_class` | `gthread` | Concurrencia con hilos dentro del único proceso. |
-| `threads` | `6` | El usuario activo ocupa hasta 3 hilos (cámara, comando, heartbeat). El resto cubre el polling de otros usuarios, una recarga con el stream anterior todavía abierto, y garantiza un hilo libre para `force-release`. |
+| `threads` | `6` | El usuario activo ocupa 1 hilo de forma continua (cámara) y otros por instantes (heartbeat, `/estado-base`, comandos: ninguno espera al hardware). El resto cubre el polling de otros usuarios, una recarga con el stream anterior todavía abierto, y garantiza un hilo libre para `force-release`. |
 | `bind` | `0.0.0.0:80` | El `ProxyPass` de Apache apunta al puerto 80. |
 | `graceful_timeout` | `120` | Tiempo para el `safe_state` de apagado. |
 | `accesslog` | apagado | Con un heartbeat cada 20 s generaría miles de líneas por día y desgastaría la SD. |
@@ -960,6 +729,8 @@ Una línea JSON por registro a stdout (journald):
 |---|---|
 | `lease` | Cada transición (`event=lease_transition`), fallas de `safe_state` con traceback, errores del watchdog. |
 | `hardware` | Pasos de respaldo de `safe_state`. |
+| `hardware.operations` | Resultado de cada operación de la base (`event=base_operation`, `operation`, `result`). |
+| `hardware.camera` | Errores al abrir o leer la webcam y reintentos. |
 | `lease.history` | Fallas de escritura, huérfanos cerrados, registros descartados. |
 | `gunicorn.*` | Formato propio (no JSON). |
 
@@ -973,17 +744,21 @@ journalctl -u labrem -o cat | jq 'select(.to_state=="FAULT")'
 
 ### 9.7 Base de datos
 
-Antes del primer despliegue se ejecuta `migrations/001_lease.sql`. Agrega la columna `role` a la tabla de usuarios (asumida `user`; verificar con `SHOW TABLES`) y crea `lease_history`. Después se asignan los administradores:
+La base `gestionUsuarios` es compartida con el sistema de gestión de usuarios, que está en producción. Regla: **el servidor no modifica tablas existentes**.
 
-```sql
-UPDATE `user` SET role = 'admin' WHERE username IN ('...');
-```
+| Tabla | Dueño | Uso del servidor |
+|---|---|---|
+| `usuarios` | Sistema de gestión de usuarios | Solo lectura de `dni` y `clase` (`identity.py`). Administrador: `clase = 'Administrador'`. |
+| `token_blocklist` | Servidor anterior | Ninguno. El JWT solo identifica; el permiso real (lease token) se revoca en memoria. |
+| `lease_history` | Este servidor | Lectura y escritura. |
+
+Antes del primer despliegue se ejecuta `migrations/001_lease.sql`, que solo crea `lease_history` (`CREATE TABLE IF NOT EXISTS`). El servidor nunca crea ni altera tablas por su cuenta.
 
 Si `lease_history` no existe, el servidor funciona igual: el historial queda en memoria y se registran advertencias.
 
 ### 9.8 Lista de verificación
 
-1. Ejecutar `migrations/001_lease.sql` y asignar administradores.
+1. Ejecutar `migrations/001_lease.sql` (solo crea `lease_history`).
 2. Configurar el cron PHP con `migrations/purge_lease_history.sql`.
 3. Crear `.env` desde `.env.example` con los secretos de producción.
 4. `pip install -r requirements.txt` en un virtualenv.
@@ -1000,6 +775,8 @@ Si `lease_history` no existe, el servidor funciona igual: el historial queda en 
 | Reinicios en bucle con `ProcessLockError` | Hay otro proceso del backend corriendo. | `ps aux \| grep gunicorn` y detener el sobrante. |
 | `history.pending` crece | La base no acepta escrituras. | Logs `lease.history`. El laboratorio no se ve afectado. |
 | El video no carga | Ticket inválido o lease terminado. | El frontend debe usar el `stream_token` vigente. |
+| El video no carga con el ticket correcto | La webcam no abre (otro proceso la usa o se desconectó). | Logs `hardware.camera`; `fuser /dev/video0`. |
+| Operaciones que terminan en `timeout` | La base no confirma: firmware colgado, Wi-Fi de los micros, o `BASE_SEGUNDOS_POR_GRADO` demasiado bajo. | Logs `event=base_operation`; medir la velocidad real de la rampa. |
 
 ---
 
@@ -1007,14 +784,14 @@ Si `lease_history` no existe, el servidor funciona igual: el historial queda en 
 
 ### 10.1 Estrategia
 
-La suite (`tests/`, **212 pruebas**, unos 4 s) verifica el comportamiento **sin hardware, sin red, sin MySQL y sin esperar tiempo real**. Lo hace reemplazando cada dependencia externa por un doble de prueba:
+La suite (`tests/`, **218 pruebas**, unos 4 s) verifica el comportamiento **sin hardware, sin red, sin MySQL y sin esperar tiempo real**. Lo hace reemplazando cada dependencia externa por un doble de prueba:
 
 | Dependencia | Doble |
 |---|---|
 | Paso del tiempo | `FakeClock`: el tiempo avanza solo con `advance(segundos)`, así un vencimiento de 15 min se prueba en microsegundos. |
 | Prototipo | `FakeDriver`: cuenta llamadas, simula fallas y puede quedar colgado hasta que el test lo libere. |
-| Módulo `LabRem` | `FakeLabRem` / `RoutesLabRem`: estados de la base, comandos exitosos, rechazados o con timeout, gráficos. |
-| Webcam | `FakeReader`: frames infinitos; registra si se cerró. |
+| Módulo `LabRem` | `FakeLabRem` / `RoutesLabRem`: estados de la base; cada comando carga la secuencia de estados del firmware y cada `com5` avanza un paso (o se congela, para simular una base en movimiento o colgada); gráficos. |
+| Webcam | `FakeReader`: frames infinitos; registra si se cerró. `BusyDevice` falla si se abre dos veces, como `/dev/video0`. |
 | MySQL | `FakeHistoryStore` (con fallas simulables) y SQLite real para el store SQL. |
 | Hilos de reset | `inline_runner`: reset en el mismo hilo, para tests deterministas. Un conjunto específico usa los hilos reales. |
 
@@ -1041,10 +818,10 @@ python -m pytest -q
 | `unit/test_gunicorn_conf.py` | 3 | `workers == 1` aunque se intente cambiar; defaults. |
 | `unit/test_settings.py` | 2 | Defaults y lectura del entorno. |
 | `api/test_lease_api.py` | 30 | Contrato de `/resource/*` y `force-release`: códigos, cuerpos, `Retry-After`, `reason`, release por header, JSON y `text/plain`. |
-| `api/test_hardware_routes.py` | 47 | Cada endpoint exige lease; `E01`/`E02`/`E04`; seguimiento asincrónico hasta la confirmación, timeout, respuesta vieja, estimación, `/estado-base` sin `com5`; gráficos; cancelación al terminar el lease; cámara (un solo dueño del dispositivo, reconexión, reintento). |
+| `api/test_hardware_routes.py` | 49 | Cada endpoint exige lease; `E01`/`E02`/`E04`; seguimiento asincrónico hasta la confirmación, timeout, respuesta vieja, estimación, `/estado-base` sin `com5`; gráficos; cancelación al terminar el lease; cámara (un solo dueño del dispositivo, reconexión, reintento). |
 | `api/test_history_sql.py` | 10 | Store sobre SQLite, endpoint de historial, una base caída no afecta al laboratorio. |
 | `api/test_async_release_and_health.py` | 7 | `release` inmediato con el hardware ocupado; `/healthz`. |
-| `api/test_app_smoke.py` | 8 | `app.py` real: login, lease, hardware, rol desde la base, endpoints viejos eliminados, historial, lock de proceso. |
+| `api/test_app_smoke.py` | 12 | `app.py` real: login (también con el DNI como número), lease, hardware, administrador según `clase`, solo lectura de `usuarios` y sin `token_blocklist`, endpoints viejos eliminados, historial, lock de proceso. |
 
 ### 10.3 Trazabilidad
 
@@ -1056,7 +833,7 @@ python -m pytest -q
 | RF4 | `test_every_hardware_endpoint_requires_a_lease`, `test_jwt_alone_is_not_enough_for_hardware` |
 | RF5, RF6 | `test_status_*`, `test_acquire_other_user_423_with_retry_after` |
 | RNF1 | `test_no_heartbeat_watchdog_releases_after_timeout` |
-| RNF2 | `test_race_inflight_command_vs_expiry`, `test_inflight_command_blocks_safe_state_and_next_request_is_revoked` |
+| RNF2 | `test_race_inflight_command_vs_expiry`, `test_lease_end_cancels_tracking_then_safe_state_runs`, `test_command_is_not_published_after_the_lease_ended` |
 | RNF3 | `test_start_with_initial_reset_runs_safe_state_in_background` |
 | RNF5 | `test_healthz_503_when_fault` |
 
@@ -1082,15 +859,20 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 | 10 | **Flask con hilos.** | Todo el hardware es bloqueante; el código existente es Flask. | Migrar a FastAPI: reescritura completa sin beneficio. |
 | 11 | **Ticket de cámara separado.** | El video necesita la credencial en la URL. | Usar el lease token en la URL. |
 | 12 | **Resultados solo durante el lease.** | Las mediciones son globales y se sobrescriben. | Persistir por sesión (trabajo futuro). |
-| 13 | **Esperar el comando en vuelo.** | Los comandos MQTT no se pueden abortar. | Abortar: no es posible en el firmware. |
+| 13 | **No interrumpir un movimiento; `safe_state` espera a la base.** | Los comandos MQTT no se pueden abortar. Al terminar la sesión se deja de seguir la operación y `safe_state` espera un estado "lista" antes de `com4`. | Abortar: no es posible en el firmware. |
 | 14 | **Reset de arranque en segundo plano.** | Un reset bloqueante podría superar el arranque de gunicorn y ocultar fallas en un bucle de reinicios. | Reset bloqueante al importar. |
 | 15 | **Historial en MySQL con respaldo en memoria.** | La base es remota; la SD no tolera escrituras frecuentes. | Archivo local de respaldo. |
 | 16 | **Purga externa, 7 días.** | Retención ajustable sin desplegar el backend. | Purga desde el servidor. |
 | 17 | **Polling en lugar de WebSocket.** | Cada conexión ocuparía un hilo; Apache requeriría `mod_proxy_wstunnel`; un F5 cortaría la señal. | WebSocket o SSE. |
 | 18 | **gunicorn 1 worker, 6 hilos.** | Margen para el polling y para que el endpoint de rescate siempre responda. | 4 hilos: un solo hilo libre. |
-| 19 | **Rol de admin en la base, consultado por request.** | Un rol revocado deja de valer al instante. | Claim en el JWT: seguiría vigente hasta vencer. |
+| 19 | **Administrador según `usuarios.clase`, consultado por request.** | La tabla es del sistema de gestión de usuarios y no se modifica; un cambio de clase vale al instante. | Columna `role` propia: modificaría una tabla ajena en producción. Claim en el JWT: seguiría vigente hasta vencer. |
 | 20 | **Secretos en `.env`.** | Estaban escritos en el código. | — |
 | 21 | **Dependencias inyectables.** | Reloj, driver, `LabRem`, cámara, store y ejecutor de resets se reciben por parámetro: lógica testeable sin hardware ni tiempo real. | Dependencias globales. |
+| 22 | **Comandos de la base asincrónicos con polling.** | Un movimiento tarda hasta ~30 s: esperarlo en el request ocupa un hilo de gunicorn y obliga a un timeout fijo. El servidor sigue la base con `com5` y el cliente lee el estado guardado. | Request bloqueante con timeout más largo; WebSocket (ver decisión 17). |
+| 23 | **Avance estimado por tiempo.** | El firmware no informa el ángulo. Solo la fase es un dato real; la barra se detiene en 95 % hasta la confirmación. | Mostrar solo la fase, sin progreso. |
+| 24 | **Un único lector de la webcam.** | `/dev/video0` admite un lector; abrir uno por stream fallaba al recargar («recurso en uso»). | Un lector por request. |
+| 25 | **Identidad detrás de un adaptador de solo lectura.** | `usuarios` es ajena y la identidad va a pasar a un sistema externo (CONFEDI). | Modelo de usuarios propio dentro de `app.py`. |
+| 26 | **Sin lista de JWT revocados.** | El JWT solo identifica; el acceso se revoca con el lease. Consultar `token_blocklist` no agregaba seguridad y acoplaba al servidor anterior. | Seguir consultándola en cada pedido. |
 
 ---
 
@@ -1112,6 +894,11 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 | 10 | `systemctl stop` con una sesión activa. | `safe_state` ejecutado. Si `atexit` no corre bajo gunicorn, agregar un hook `worker_exit`. |
 | 11 | Segundo proceso del backend. | `ProcessLockError` inmediato. |
 | 12 | Video a través de Apache con gunicorn. | Stream fluido que se corta al terminar la sesión. |
+| 13 | Recargar la página y salir y volver a entrar varias veces con el video abierto. | Nunca «recurso en uso». |
+| 14 | Inclinar de 0° a 15° y volver; cronometrar. | Confirma `BASE_SEGUNDOS_POR_GRADO` (hoy 2 s/°) y que no hay `timeout`. |
+| 15 | `/iniciar` desde un ángulo alto. | La base termina en `Exp Reiniciado` sin otro comando. |
+| 16 | Terminar la sesión a mitad de una inclinación. | `safe_state` espera que la base quede lista y la lleva a 0° sin `com6`. |
+| 17 | Unidad del tiempo que envía el móvil. | Si son ms, corregir la integración de velocidad y posición en `procesarDatos` (hoy no convierte a segundos). |
 
 ### 12.2 Seguridad
 
@@ -1120,7 +907,7 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 | `POST /` emite un JWT a cualquiera que conozca un DNI registrado; la sesión PHP solo se valida en el frontend. | Cualquiera puede obtener una identidad y pedir el laboratorio. | Validar la sesión en el servidor (consultar al PHP con la cookie, o un token firmado por el PHP). |
 | Los secretos estuvieron escritos en el código en versiones anteriores. | Visibles en el historial de git. | Rotar la clave del JWT y la contraseña de MySQL. |
 | El backend es accesible en `10.150.0.102:80` sin pasar por Apache. | Se puede eludir Apache (impacto bajo). | Firewall que permita solo a Apache; restringir `CORS_ORIGINS`. |
-| No hay logout: `TokenBlocklist` nunca se escribe. | Un JWT no se puede revocar antes de 1 h. | Endpoint de logout. |
+| No hay lista de JWT revocados. | Un JWT robado sirve para identificarse hasta que vence (1 h), aunque no da acceso al hardware sin un lease. | Bajar `JWT_LIFETIME_S`; con el sistema de CONFEDI, la revocación será del proveedor de identidad. |
 | El DNI aparece en logs e historial. | Datos personales. | Retención acotada; journald en memoria. |
 
 ### 12.3 Limitaciones funcionales
@@ -1130,6 +917,7 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 - **Dos pestañas, una sesión:** consecuencia del re-acquire idempotente.
 - **Estimaciones aproximadas:** en `LOCKED` el tiempo es una cota superior; en `RESETTING` es una estimación fija de 10 s.
 - **Gráficos antes del primer experimento:** responden `500`.
+- **Gráficos del usuario anterior:** las mediciones son globales; quien entra puede ver el último experimento de otra persona hasta hacer el suyo.
 - **Ángulo estimado, no medido:** el firmware no informa el ángulo; el avance de la rampa es una estimación por tiempo.
 - **Historial volátil:** se pierde si el proceso muere mientras la base está caída.
 
@@ -1143,7 +931,7 @@ Requieren la Raspberry y el prototipo: MQTT real y comportamiento del firmware, 
 
 ### 12.5 Trabajo futuro
 
-Cliente del lease en el frontend React; validación de identidad en el servidor; resultados por sesión; cola o reservas; estado compartido si alguna vez hiciera falta más de un proceso; métricas.
+Cliente del lease y barra de progreso en el frontend React; exportación de resultados y predicciones en CSV y `.mat`; validación de identidad en el servidor; resultados por sesión; ángulo real informado por el firmware; cola o reservas; estado compartido si alguna vez hiciera falta más de un proceso; métricas.
 
 ---
 

@@ -1,0 +1,42 @@
+# Unit de PRUEBAS: corre el servidor nuevo en paralelo al servicio actual, sin chocar.
+# Copiar a /etc/systemd/system/labrem-pruebas.service y AJUSTAR User, Group y las rutas.
+#
+#   sudo systemctl daemon-reload
+#   sudo systemctl start labrem-pruebas      # no hace falta enable: no arranca al bootear
+#   journalctl -u labrem-pruebas -f -o cat
+#   sudo systemctl stop labrem-pruebas
+#
+# Escucha solo en 127.0.0.1:8080: no es accesible desde la red. Para Postman, abrir un
+# túnel desde la PC (ssh -L 8080:127.0.0.1:8080 pi@<IP>) y usar http://localhost:8080.
+#
+# OJO: el puerto no choca, pero el HARDWARE sí. Al arrancar se conecta al MQTT y lleva la
+# rampa a 0° (safe_state), y la webcam admite un solo lector. Probar con el prototipo solo
+# con el servicio viejo detenido y sin alumnos usando el laboratorio.
+
+[Unit]
+Description=LabRem lease - PRUEBAS (solo 127.0.0.1:8080)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# AJUSTAR: usuario dueño del código y del .env
+User=pi
+Group=pi
+# Acceso a /dev/video0 (cámara)
+SupplementaryGroups=video
+# AJUSTAR: carpeta Server/ (decouple lee el .env desde acá)
+WorkingDirectory=/home/pi/labrem-lease/Server
+# gunicorn NO lee el .env: el puerto va acá.
+Environment=GUNICORN_BIND=127.0.0.1:8080
+# AJUSTAR: gunicorn del virtualenv
+ExecStart=/home/pi/labrem-lease/venv/bin/gunicorn -c gunicorn.conf.py app:app
+
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+# Mayor que graceful_timeout de gunicorn (120 s): deja terminar el safe_state del apagado.
+KillSignal=SIGTERM
+TimeoutStopSec=150
+
+# Sin [Install] a propósito: solo arranca a mano con `systemctl start`.

@@ -2,7 +2,7 @@
 
 Servidor Flask que controla el prototipo físico del laboratorio (MQTT) y garantiza que un solo usuario lo opere a la vez mediante un **lease con heartbeat**.
 
-La documentación técnica completa está en [`technical.md`](technical.md).
+La documentación técnica completa está en [`technical.md`](technical.md) y el contrato HTTP en [`api-reference.md`](api-reference.md).
 
 ## Inicio rápido
 
@@ -23,13 +23,16 @@ Para el despliegue con systemd ver [`deploy/README.md`](deploy/README.md) y la s
 ```
 Server/
 ├── app.py                 # punto de entrada: configuración, DB, login, cableado
+├── identity.py            # identidad: lectura de `usuarios` (solo lectura)
 ├── LabRem.py              # cliente MQTT, procesamiento y gráficos (heredado)
 ├── gunicorn.conf.py       # 1 worker, 6 hilos
 ├── lease/                 # lease: lógica, API HTTP, historial, configuración
-├── hardware/              # acceso físico: controlador con fencing, driver, rutas
+├── hardware/              # acceso físico: controlador con fencing, driver, rutas,
+│                          #   operaciones asincrónicas y cámara
 ├── migrations/            # SQL de la base de datos
 ├── deploy/                # unit de systemd y guía de despliegue
 ├── technical.md           # documentación técnica
+├── api-reference.md       # referencia de la API (para el frontend)
 ├── docs/diagrams/         # diagramas: código Mermaid (.mmd) y SVG generados
-└── tests/                 # 189 pruebas (unitarias y de API)
+└── tests/                 # 218 pruebas (unitarias y de API)
 ```

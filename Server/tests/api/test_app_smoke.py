@@ -32,8 +32,9 @@ def real_app(monkeypatch, tmp_path):
     module = importlib.import_module("app")
     with module.app.app_context():
         module.db.create_all()
-        module.db.session.add(module.User(username="alice", password="x"))
-        module.db.session.add(module.User(username="root", password="x", role="admin"))
+        Usuario = module.directory.model
+        module.db.session.add(Usuario(dni="alice", clase="Usuario Estandar"))
+        module.db.session.add(Usuario(dni="root", clase="Administrador"))
         module.db.session.commit()
     manager = module.app.extensions["lease_manager"]
     assert wait_until(lambda: manager.status().state is LeaseState.FREE)
@@ -80,7 +81,7 @@ def test_login_no_longer_blocks_when_resource_is_busy(real_app):
     assert login(client, "alice").status_code == 200  # antes: 400 "Laboratorio ocupado"
 
 
-def test_admin_role_comes_from_the_database(real_app):
+def test_admin_comes_from_clase_in_usuarios(real_app):
     module, _, manager = real_app
     client = module.app.test_client()
     alice = {"Authorization": "Bearer " + login(client, "alice").get_json()["token"]}
@@ -134,3 +135,39 @@ def test_healthz_is_exposed(real_app):
     client = real_app[0].app.test_client()
     r = client.get("/healthz")
     assert r.status_code == 200 and r.get_json()["lease_state"] == "FREE"
+
+
+def test_login_accepts_numeric_dni_and_the_jwt_works(real_app):
+    module, _, _ = real_app
+    with module.app.app_context():
+        module.db.session.add(module.directory.model(dni="40722571", clase="Usuario Estandar"))
+        module.db.session.commit()
+    client = module.app.test_client()
+    r = client.post("/", json={"username": 40722571})  # número en el JSON
+    assert r.status_code == 200
+    h = {"Authorization": "Bearer " + r.get_json()["token"]}
+    assert client.post("/resource/acquire", headers=h).status_code == 200
+
+
+def test_login_without_body_is_401(real_app):
+    client = real_app[0].app.test_client()
+    assert client.post("/").status_code == 401
+    assert client.post("/", json={}).status_code == 401
+
+
+def test_only_reads_usuarios_and_owns_only_lease_history(real_app):
+    module = real_app[0]
+    # Tablas que conoce el servidor: la ajena (solo lectura) y la propia. Sin token_blocklist.
+    assert set(module.db.metadata.tables) == {"usuarios", "lease_history"}
+    assert [c.name for c in module.directory.model.__table__.columns] == ["id", "dni", "clase"]
+
+
+def test_is_admin_denies_when_the_database_fails(real_app, monkeypatch):
+    module = real_app[0]
+
+    def boom(dni):
+        raise RuntimeError("base caída")
+
+    monkeypatch.setattr(module.directory, "lookup", boom)
+    with module.app.app_context():
+        assert module.directory.is_admin("root") is False

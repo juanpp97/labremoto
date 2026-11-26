@@ -9,6 +9,7 @@ from flask_jwt_extended import create_access_token, JWTManager
 from flask_sqlalchemy import SQLAlchemy
 
 import LabRem as LR
+from identity import UsuariosDirectory
 from hardware.labrem_driver import LabRemDriver
 from hardware.operations import OperationRunner
 from hardware.routes import create_hardware_blueprint
@@ -30,20 +31,12 @@ app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(seconds=lease_settings.jwt_li
 app.config['SQLALCHEMY_DATABASE_URI'] = config("DATABASE_URI")
 jwt = JWTManager(app)
 
-###################### Modelos ######################
+###################### Base de datos ######################
+# `usuarios` es del sistema de gestión de usuarios (ajeno, en producción): solo se lee.
+# `lease_history` es la única tabla propia (ver migrations/001_lease.sql).
+# El servidor nunca crea ni modifica tablas.
 db = SQLAlchemy(app)
-class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(80), unique=True, nullable=False)
-    password = db.Column(db.String(80), nullable=False)
-    role = db.Column(db.String(20), nullable=False, default='user', server_default='user')
-
-class TokenBlocklist(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    jti = db.Column(db.String(36), nullable=False, index=True)
-    date_created = db.Column(db.DateTime, nullable=False)
-
-# Historial de leases (tabla lease_history, ver migrations/001_lease.sql)
+directory = UsuariosDirectory(db)
 LeaseHistory, lease_history_store = build_sql_history(db, app)
 
 ###################### Callbacks ######################
@@ -55,40 +48,28 @@ def callback(str):
 def callback(jwt_header, jwt_payload):
     return (jsonify(msg="Ya no puedes acceder a esta url", code="F01"), 401)
 
-@jwt.token_in_blocklist_loader
-def check_if_token_revoked(jwt_header, jwt_payload):
-    jti = jwt_payload["jti"]
-    token = db.session.query(TokenBlocklist.id).filter_by(jti=jti).scalar()
-    return token is not None
-
 @jwt.invalid_token_loader
 def callback(str):
     return (jsonify(msg = "Credenciales inválidas", code="F02"), 401)
 
 ###################### Login (identidad) ######################
 # El JWT solo identifica al usuario. El acceso al hardware lo controla el lease:
-# POST /resource/acquire (ver lease/flask_api.py).
+# POST /resource/acquire (ver lease/flask_api.py). No hay logout ni lista de JWT
+# revocados: el permiso real (lease token) se revoca en memoria al terminar la sesión.
 @app.route("/", methods = ["POST"])
 def index():
-    username = request.json.get("username")
-    user = User.query.filter_by(username=username).first()
-    if user:
-        return jsonify(token=create_access_token(identity=username))
+    data = request.get_json(silent=True) or {}
+    identity = directory.lookup(data.get("username"))
+    if identity:
+        # El subject del JWT debe ser texto (PyJWT 2.10+): el DNI se normaliza a str.
+        return jsonify(token=create_access_token(identity=identity.username))
     return (jsonify(msg = "Credenciales Incorrectas", code="E00"), 401)
 
 ###################### Lease + hardware ######################
-def is_admin(identity):
-    try:
-        user = User.query.filter_by(username=identity).first()
-    except Exception:
-        app.logger.exception("No se pudo consultar el rol del usuario")
-        return False
-    return bool(user and user.role == "admin")
-
 LR.conectar()
 # El estado del lease vive en memoria: un solo proceso. LEASE_LOCK_FILE vacío desactiva el guard.
 setup_resource(
-    app, LabRemDriver(LR), lease_settings, is_admin=is_admin, history_store=lease_history_store,
+    app, LabRemDriver(LR), lease_settings, is_admin=directory.is_admin, history_store=lease_history_store,
     process_lock_path=config(
         "LEASE_LOCK_FILE", default=os.path.join(tempfile.gettempdir(), "labrem-lease.lock")
     ),

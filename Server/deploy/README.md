@@ -17,6 +17,56 @@ sudo systemctl daemon-reload && sudo systemctl enable --now labrem
 Antes del primer arranque, ejecutar en MySQL `Server/migrations/001_lease.sql` y
 configurar el cron del servidor PHP con `Server/migrations/purge_lease_history.sql`.
 
+## Instalación sin internet en la Raspberry
+
+Respecto del servidor anterior, el código nuevo solo agrega `gunicorn` (con su dependencia
+`packaging`) y `python-decouple`. En la Raspberry actual se instalan en el virtualenv existente
+(`~/Desktop/LabRem/EntornoVirtual`), que ya tiene `packaging`:
+
+```bash
+~/Desktop/LabRem/EntornoVirtual/bin/pip install --no-index --no-deps --find-links ~/wheels gunicorn python-decouple
+```
+
+Para una instalación desde cero: Los tres son Python puro: se descargan en una PC con
+internet y se copian.
+
+```bash
+# En la PC
+pip download gunicorn python-decouple packaging --no-deps -d wheels
+scp -r wheels pi@<IP>:/home/pi/labrem-lease/
+
+# En la Raspberry
+cd /home/pi/labrem-lease
+python3 -m venv --system-site-packages venv      # reutiliza las librerías ya instaladas
+venv/bin/pip install --no-index --find-links wheels gunicorn python-decouple packaging
+venv/bin/python -c "import flask, flask_cors, flask_sqlalchemy, flask_jwt_extended, imageio, PIL, numpy, scipy, matplotlib, parse, paho.mqtt.client, pymysql, decouple, gunicorn; print('ok')"
+```
+
+- Requiere Python 3.8 o superior.
+- `paho-mqtt` 1.x o 2.x: `LabRem.py` crea el cliente sin argumentos (`mqtt.Client()`), y en ese caso la 2.x
+  usa la API de callbacks 1.x (solo emite un `DeprecationWarning`). La Raspberry usa 2.1.0.
+- Si las librerías del servidor anterior están en su propio virtualenv (ver el `ExecStart`
+  de su unit), instalar las ruedas en ese virtualenv y usar su `gunicorn`.
+
+## Pruebas en paralelo al servicio actual
+
+`labrem-pruebas.service` levanta el servidor nuevo en `127.0.0.1:8080`, sin arranque
+automático, para probarlo con Postman mientras el servicio actual sigue en el puerto 80.
+
+```bash
+sudo cp Server/deploy/labrem-pruebas.service /etc/systemd/system/   # ajustar User/Group/rutas
+sudo systemctl daemon-reload
+sudo systemctl start labrem-pruebas
+ssh -L 8080:127.0.0.1:8080 pi@<IP>          # desde la PC; Postman en http://localhost:8080
+```
+
+El puerto no choca, **el hardware sí**: al arrancar el servidor lleva la rampa a 0° y la
+webcam admite un solo lector. Probar con el prototipo solo con el servicio actual detenido
+y sin alumnos usando el laboratorio.
+
+Para pasar a producción: detener y deshabilitar el servicio anterior, instalar
+`labrem.service` (puerto 80) y `systemctl enable --now labrem`.
+
 ## Qué esperar al arrancar
 
 1. El proceso toma un lock de archivo (`LEASE_LOCK_FILE`). Un segundo proceso o worker

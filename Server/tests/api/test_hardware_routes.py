@@ -15,6 +15,7 @@ ENDPOINTS = [
     ("get", "/resultados/grafica-aceleracion"),
     ("get", "/resultados/grafica-velocidad"),
     ("get", "/resultados/grafica-espacio"),
+    ("get", "/estado-base"),
 ]
 
 

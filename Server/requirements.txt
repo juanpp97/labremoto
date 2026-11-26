@@ -10,6 +10,6 @@ parse
 numpy
 imageio
 python-decouple
-paho-mqtt
+paho-mqtt<3
 pymysql
 gunicorn; sys_platform != "win32"
