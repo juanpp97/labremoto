@@ -32,7 +32,7 @@ Contrato HTTP completo del backend: credenciales, endpoints, cuerpos, códigos d
 | **URL base** | Producción: `https://labremotos.fica.unsl.edu.ar/raspi/`. Apache elimina el prefijo `/raspi` antes de reenviar a la Raspberry. |
 | **Formato** | JSON, salvo los gráficos (`image/png`) y la cámara (`multipart/x-mixed-replace`). |
 | **Cuerpo de los pedidos** | `POST /` espera JSON. `POST /inclinar` espera **formulario** (`application/x-www-form-urlencoded` o `multipart/form-data`), no JSON. `POST /resource/release` acepta header, JSON o formulario. El resto no lleva cuerpo. |
-| **CORS** | Configurable con `CORS_ORIGINS` (default `*`). En producción frontend y API comparten dominio. |
+| **CORS** | Configurable con `CORS_ORIGINS` (default `*`). Expone `Retry-After`, para que un cliente de otro origen pueda leerlo. En producción frontend y API comparten dominio. |
 | **Tiempos** | Todas las duraciones se expresan en **segundos**. Las fechas, en ISO 8601 con zona UTC. |
 | **Idioma** | Los campos `msg` y `mensaje` están en español y se pueden mostrar al usuario tal cual. |
 
@@ -81,8 +81,8 @@ Un lease termina si pasan **75 s** sin señales de vida (`heartbeat_timeout`), y
 
 1. **Heartbeat** con el intervalo que indica el servidor (`heartbeat_every`, hoy 20 s), no con un valor fijo.
 2. **Cuenta regresiva** basada en `seconds_remaining` del heartbeat, no en un reloj propio.
-3. **Comandos de la base:** responden `202` y el movimiento sigue en el servidor. Consultar `GET /estado-base` cada **1 s** mientras `resultado` sea `en_curso`. No enviar otro comando ni pedir gráficos hasta entonces (responderían `409 E04`).
-4. **Gráficos** después de que `/iniciar` terminó como `completada`, y **antes** de liberar la sesión.
+3. **Comandos de la base:** responden `202` y el movimiento sigue en el servidor. Consultar `GET /estado-base` cada **1 s** mientras `resultado` sea `en_curso`. No enviar otro comando hasta entonces (respondería `409 E04`).
+4. **Gráficos** apenas `/estado-base` informe `resultados: "listos"`, aunque la rampa todavía esté volviendo; y **antes** de liberar la sesión.
 5. **Cerrar la pestaña** (`pagehide`): liberar con `navigator.sendBeacon(url, JSON.stringify({lease_token}))`. `sendBeacon` no permite headers, por eso `release` acepta el token en el cuerpo, incluso como `text/plain`.
 6. **Laboratorio ocupado:** consultar `/resource/status` cada 30 a 60 s, o según `available_in_seconds`.
 7. **Ante un `401` con `reason`**, mostrar el mensaje correspondiente (ver [12.3](#123-valores-de-reason)) y volver a la pantalla inicial.
@@ -204,18 +204,20 @@ Sin credencial. Nunca revela quién usa el laboratorio.
 
 ## 7. Base: comandos y estado
 
-Los tres comandos son **asincrónicos**. Un movimiento de la rampa tarda unos 2 s por grado (hasta ~30 s), así que el servidor:
+Los tres comandos son **asincrónicos**. Un movimiento de la rampa tarda unos 4,5 s más 1 s por grado (hasta ~20 s; un experimento completo, unos 6 s más la vuelta), así que el servidor:
 
 1. verifica que la base esté lista,
 2. publica el comando y responde `202`,
 3. sigue el movimiento por su cuenta, consultando a la base cada 1 s,
 4. guarda el estado, que el cliente lee en `GET /estado-base`.
 
-Mientras una operación está en curso, **cualquier otro comando o gráfico responde `409 E04`**.
+Mientras una operación está en curso, **cualquier otro comando responde `409 E04`**. Los gráficos no: se sirven apenas el resultado del experimento está listo.
+
+Si la sesión termina durante una operación (release, vencimiento o un administrador), el servidor **igual espera a que la base termine** antes de llevarla a 0°: el laboratorio puede quedar en `RESETTING` unos segundos más.
 
 ### `POST /inclinar`
 
-**Credencial:** `X-Lease-Token`. **Cuerpo** (formulario): `angulo`, número entre 0 y 15 (si se omite, 0).
+**Credencial:** `X-Lease-Token`. **Cuerpo** (formulario): `angulo`, número entre 0 y 10 (si se omite, 0).
 
 Termina cuando la base informa `Base lista`.
 
@@ -223,7 +225,9 @@ Termina cuando la base informa `Base lista`.
 
 **Credencial:** `X-Lease-Token`.
 
-Suelta el móvil. Al terminar el experimento la rampa vuelve sola a 0°; la operación termina cuando la base informa `Exp Reiniciado`. A partir de ahí los gráficos tienen los datos nuevos.
+Suelta el móvil. Al terminar el experimento la rampa vuelve sola a 0°; la operación termina cuando la base informa `Exp Reiniciado` (después de `Reiniciando Exp`).
+
+Los resultados se calculan **apenas llegan los datos**, sin esperar a que la rampa termine de volver: `resultados` en `/estado-base` pasa de `pendientes` a `listos` (o `invalidos`) y desde ese momento se pueden pedir los gráficos. Si el móvil no envió sus datos, el servidor se los vuelve a pedir mientras la rampa vuelve y, si no llegan, calcula con los sensores de barrera.
 
 ### `GET /reiniciar`
 
@@ -236,9 +240,10 @@ Lleva la rampa a 0°. Termina cuando la base informa `Exp Reiniciado`.
 | Código | Cuerpo | Cuándo |
 |---|---|---|
 | `202` | Estado de la operación (mismo formato que `/estado-base`). | Comando enviado; la base empieza a moverse. |
-| `400` | `{"msg": "Ángulo Inválido", "code": "E02"}` | Solo `/inclinar`: fuera de 0 a 15, o no numérico. |
+| `400` | `{"msg": "Ángulo Inválido", "code": "E02"}` | Solo `/inclinar`: fuera de 0 a 10, o no numérico. |
 | `400` | `{"msg": "La base no está lista", "code": "E01"}` | La base estaba ocupada (por ejemplo, terminando un movimiento). |
 | `409` | `{"msg": "Hay una operación en curso", "code": "E04"}` | Todavía se está ejecutando el comando anterior. |
+| `503` | `{"msg": "Sin comunicación con la base", "code": "E06"}` | El servidor perdió la conexión MQTT con el prototipo. |
 | `401` | `{"error": "lease_invalid", "reason": "<motivo>"}` | Lease inválido o terminado. |
 
 ### `GET /estado-base`
@@ -253,8 +258,10 @@ Con una operación en la sesión:
 {
   "operacion": "inclinar",
   "resultado": "en_curso",
+  "etapa": "Inclinando a 10°",
   "fase": "Posicionando base",
   "fase_hace_s": 0.4,
+  "fase_desde_comando": true,
   "desde": 0.0,
   "hasta": 10.0,
   "angulo_estimado": 4.6,
@@ -263,23 +270,26 @@ Con una operación en la sesión:
   "estimado_s": 23.0,
   "restante_s": 13.8,
   "demorado": false,
-  "mensaje": null
+  "mensaje": null,
+  "resultados": null
 }
 ```
 
 Sin operaciones en esta sesión:
 
 ```json
-{"operacion": null, "resultado": null, "fase": null, "fase_hace_s": null, "angulo_estimado": 0.0, "mensaje": null}
+{"operacion": null, "resultado": null, "fase": null, "fase_hace_s": null, "angulo_estimado": 0.0, "mensaje": null, "resultados": null}
 ```
 
 | Campo | Tipo | Significado |
 |---|---|---|
 | `operacion` | `string \| null` | `inclinar`, `iniciar` o `reiniciar`. `null` si en esta sesión no hubo ninguna. Una sesión nueva no ve las operaciones de la anterior. |
 | `resultado` | `string \| null` | Ver la tabla siguiente. |
-| `fase` | `string \| null` | Último estado que informó la base. Es un **dato real**: `Posicionando base`, `Base lista`, `Iniciando Exp...`, `Exp Terminado`, `Reiniciando Exp`, `Exp Reiniciado`. |
-| `fase_hace_s` | `number \| null` | Antigüedad de `fase`, en segundos. |
-| `desde` | `number \| null` | Ángulo de partida. `null` si se desconoce (tras un `timeout` o una cancelación). |
+| `etapa` | `string` | **Lo que hay que mostrarle al usuario.** Qué está haciendo la base según la operación: `Inclinando a 5°`, `Inclinando a 5° (primero vuelve a 0°)`, `Experimento en curso`, `Volviendo a 0°`, `Esperando el hardware`; al terminar, el estado confirmado (`Base lista`, `Exp Reiniciado`) o el `mensaje` de error. Solo existe con una operación en la sesión. |
+| `fase` | `string \| null` | Último estado **crudo** que informó la base (com5): `Posicionando base`, `Base lista`, `Iniciando Exp...`, `Exp Terminado`, `Reiniciando Exp`, `Exp Reiniciado`. Es para diagnóstico: mientras la rampa se mueve el firmware puede informar estados falsos (por ejemplo `Exp Reiniciado` durante una inclinación), así que no conviene mostrarlo como estado actual. |
+| `fase_hace_s` | `number \| null` | Hace cuántos segundos **llegó** `fase` desde la base. |
+| `fase_desde_comando` | `boolean` | `true` si llegó algún estado de la base después de enviar el comando. Mientras sea `false`, `fase` es el estado **anterior** al comando: mostrar «esperando respuesta de la base», no como estado actual. |
+| `desde` | `number \| null` | Ángulo de partida. `null` si se desconoce (tras un `timeout` o un `error`). |
 | `hasta` | `number` | Ángulo de destino (0 en `iniciar` y `reiniciar`). |
 | `angulo_estimado` | `number \| null` | Ángulo **estimado** de la rampa. Ver la nota de abajo. |
 | `progreso` | `number` | De 0 a 1. Se detiene en **0,95** hasta que la base confirma; recién ahí pasa a 1. |
@@ -287,17 +297,19 @@ Sin operaciones en esta sesión:
 | `estimado_s` | `number` | Duración estimada total. |
 | `restante_s` | `number` | `estimado_s − transcurrido_s` (mínimo 0). Es 0 cuando la operación terminó. |
 | `demorado` | `boolean` | `true` si sigue en curso y ya superó `estimado_s`. Sugerencia: mostrar «tardando más de lo esperado». |
-| `mensaje` | `string \| null` | Texto para el usuario cuando `resultado` es `timeout`, `cancelada` o `error`. |
+| `mensaje` | `string \| null` | Texto para el usuario cuando `resultado` es `timeout` o `error`. |
+| `resultados` | `string \| null` | Resultados del experimento de esta sesión: `pendientes`, `listos` o `invalidos`. `null` si la sesión no inició ninguno. Cuando pasa a `listos`, pedir los gráficos **sin esperar** a que `resultado` sea `completada`: la rampa puede estar volviendo todavía. |
 
 | `resultado` | Significado | Qué hacer |
 |---|---|---|
 | `en_curso` | La base se está moviendo. | Seguir consultando cada 1 s. |
 | `completada` | La base confirmó el estado final. | Habilitar el siguiente paso. |
 | `timeout` | La base no confirmó dentro del límite (estimado × 1,5 + 10 s). | Mostrar `mensaje`. Se puede volver a intentar; si la base sigue ocupada se recibe `400 E01`. |
-| `cancelada` | La sesión terminó durante la operación. | El próximo request recibirá `401`. |
-| `error` | Falló la comunicación con la base. | Mostrar `mensaje` y reintentar. |
+| `error` | Se perdió la comunicación con la base (MQTT). | Mostrar `mensaje`; los comandos siguientes responderán `503 E06` hasta que vuelva. |
 
-> **El ángulo es una estimación.** El firmware no informa el ángulo real de la rampa. `angulo_estimado`, `progreso` y `restante_s` se calculan con el tiempo transcurrido y una velocidad de ~2 s por grado (`BASE_SEGUNDOS_POR_GRADO`). Solo `fase` y `resultado` reflejan lo que informó la base. Conviene presentarlo como «≈ 4,6°».
+> **El ángulo es una estimación.** El firmware no informa el ángulo real de la rampa. `angulo_estimado`, `progreso` y `restante_s` se calculan con el tiempo transcurrido y una velocidad medida en el prototipo (4,5 s fijos más 1 s por grado; `BASE_MARGEN_S` y `BASE_SEGUNDOS_POR_GRADO`). Solo `fase` y `resultado` reflejan lo que informó la base. Conviene presentarlo como «≈ 4,6°».
+>
+> **Reinclinar pasa por 0°.** Si la base ya está inclinada y se pide otro ángulo, el firmware primero vuelve a 0° y después sube: 8° → 5° recorre 13°, no 3°. La estimación usa ese recorrido y `angulo_estimado` baja hasta 0 y vuelve a subir.
 
 ---
 
@@ -310,19 +322,19 @@ Sin operaciones en esta sesión:
 | Gráfico | Contenido |
 |---|---|
 | `/grafica-sensores` | Posición de los sensores de barrera vs. tiempo, con interpolación. |
-| `/resultados/grafica-aceleracion` | Aceleración medida, valor teórico g·sen(θ) y promedio. |
-| `/resultados/grafica-velocidad` | Velocidad integrada. |
-| `/resultados/grafica-espacio` | Posición integrada. |
+| `/resultados/grafica-aceleracion` | Valor teórico g·sen(θ) y aceleración promedio medida, como rectas (eje de 0 a 3 m/s²). |
+| `/resultados/grafica-velocidad` | Velocidad (recta: aceleración constante). |
+| `/resultados/grafica-espacio` | Posición. |
 
 | Código | Cuerpo | Cuándo |
 |---|---|---|
 | `200` | `image/png` | — |
-| `409` | `{"msg": "Hay una operación en curso", "code": "E04"}` | La base se está moviendo. |
-| `500` | — | Todavía no hay mediciones (antes del primer experimento desde que arrancó el servidor). |
+| `409` | `{"msg": "<motivo>", "code": "E05"}` | No hay resultados listos: el experimento todavía no terminó, no se hizo ninguno, o un sensor de barrera no registró el paso del móvil. `msg` explica cuál. |
 | `401` | `{"error": "lease_invalid", "reason": "<motivo>"}` | Lease inválido o terminado. |
 
 - Como requieren el header `X-Lease-Token`, **no se pueden usar directamente en un `<img src>`**: hay que pedirlos con `fetch` y mostrar el resultado con `URL.createObjectURL(blob)` (ver [13.2](#132-javascript)).
 - Los gráficos muestran **el último experimento realizado en el laboratorio**. No se guardan en el servidor: descargarlos antes de liberar la sesión.
+- Si el móvil no envió los datos del acelerómetro (apagado o sin batería), los gráficos se calculan a partir de los sensores de barrera, como en la versión anterior.
 
 ---
 
@@ -406,8 +418,9 @@ Sin credencial. Pensado para monitoreo.
 |---|---|
 | `200` | El servicio opera (`FREE`, `LOCKED` o `RESETTING`). |
 | `503` | `"status": "fault"`: el hardware quedó en `FAULT`. |
+| `503` | `"status": "degraded"`: falla una verificación de `checks` (hoy, `mqtt`: conexión con el broker). |
 
-`history` es `null` si el historial no está configurado.
+`history` es `null` si el historial no está configurado. `checks` aparece si hay verificaciones registradas, por ejemplo `{"mqtt": true}`.
 
 ---
 
@@ -425,9 +438,11 @@ Sin credencial. Pensado para monitoreo.
 | `403` | `forbidden` | Se requiere un administrador. |
 | `404` | `history_disabled` | Historial no configurado. |
 | `409` | `E04` | Hay una operación de la base en curso. |
+| `409` | `E05` | No hay resultados listos del experimento (gráficos). |
 | `423` | `resource_busy` | Laboratorio ocupado o reseteando. Incluye `Retry-After`. |
-| `500` | — | Gráfico sin mediciones, o error interno. |
+| `500` | — | Error interno. |
 | `503` | `resource_fault` | Hardware en falla. |
+| `503` | `E06` | Sin comunicación MQTT con la base. |
 | `503` | `history_unavailable` | No se pudo leer el historial. |
 
 ### 12.2 `401` en los endpoints protegidos por lease
@@ -489,10 +504,15 @@ async function inclinar(angulo, onProgress) {
   return seguir(onProgress);
 }
 
-async function seguir(onProgress) {
+async function seguir(onProgress, onResultados) {
+  let avisado = false;
   for (;;) {
     const estado = await (await fetch(BASE + "estado-base", { headers: lease() })).json();
     onProgress(estado);                           // fase, progreso, angulo_estimado, demorado…
+    if (estado.resultados === "listos" && !avisado) {
+      avisado = true;
+      onResultados();                             // pedir los gráficos ya, aunque la rampa siga volviendo
+    }
     if (estado.resultado !== "en_curso") return estado;
     await new Promise((ok) => setTimeout(ok, 1000));
   }

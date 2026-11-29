@@ -21,10 +21,13 @@ def driver_for(lr, **kw):
     return LabRemDriver(lr, sleep=t.sleep, monotonic=t.monotonic, **kw)
 
 
-def test_already_homed_sends_nothing():
+def test_reported_homed_still_sends_com4():
+    # El firmware informa "Exp Reiniciado" también durante com3 (rampa subiendo):
+    # ese estado no alcanza para dar la rampa por estacionada.
     lr = FakeLabRem(STATE_HOMED)
     driver_for(lr).safe_state()
-    assert lr.sent == [] and lr.hard_resets == 0
+    assert lr.sent == [("com4", STATE_HOMED)]
+    assert lr.hard_resets == 0
 
 
 def test_ready_base_is_homed_with_com4_and_target():
@@ -81,4 +84,6 @@ def test_safe_state_is_idempotent():
     d = driver_for(lr)
     d.safe_state()
     d.safe_state()
-    assert [m for m, _ in lr.sent] == ["com4"]  # la segunda vez ya estaba en 0
+    # Cada llamada manda com4 (desde 0° termina enseguida) y nunca escala a com6.
+    assert [m for m, _ in lr.sent] == ["com4", "com4"]
+    assert lr.estado_base == STATE_HOMED and lr.hard_resets == 0

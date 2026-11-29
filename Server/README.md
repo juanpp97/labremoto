@@ -24,7 +24,9 @@ Para el despliegue con systemd ver [`deploy/README.md`](deploy/README.md) y la s
 Server/
 ├── app.py                 # punto de entrada: configuración, DB, login, cableado
 ├── identity.py            # identidad: lectura de `usuarios` (solo lectura)
-├── LabRem.py              # cliente MQTT, procesamiento y gráficos (heredado)
+├── LabRem.py              # cliente MQTT y captura de las mediciones
+├── calculo.py             # cálculo de resultados y gráficos
+├── legacy/                # LabRem.py que corría en la Raspberry (solo registro)
 ├── gunicorn.conf.py       # 1 worker, 6 hilos
 ├── lease/                 # lease: lógica, API HTTP, historial, configuración
 ├── hardware/              # acceso físico: controlador con fencing, driver, rutas,
@@ -34,5 +36,5 @@ Server/
 ├── technical.md           # documentación técnica
 ├── api-reference.md       # referencia de la API (para el frontend)
 ├── docs/diagrams/         # diagramas: código Mermaid (.mmd) y SVG generados
-└── tests/                 # 218 pruebas (unitarias y de API)
+└── tests/                 # 272 pruebas (unitarias y de API)
 ```

@@ -34,7 +34,29 @@ def test_unknown_angle_plans_for_the_worst_case(runner):
     runner._angulo, runner._angulo_epoch = None, 1
     p = runner.plan_reiniciar(1)
     assert p.desde is None
-    assert p.movimiento_s == 2.0 * 15
+    assert p.movimiento_s == 2.0 * 10  # peor caso: el ángulo máximo
+
+
+def test_retilt_goes_through_zero(runner):
+    # 8° → 5°: el firmware baja a 0° y sube a 5°, son 13° de recorrido, no 3°.
+    runner._angulo, runner._angulo_epoch = 8.0, 1
+    p = runner.plan_inclinar(1, 5.0)
+    assert p.pasa_por_cero and p.movimiento_s == 2.0 * 13
+    op = started(p)
+    assert _describe(op, now=110.0, angulo_actual=None)["angulo_estimado"] == 3.0  # bajando (5° recorridos)
+    assert _describe(op, now=122.0, angulo_actual=None)["angulo_estimado"] == 3.0  # subiendo (11° recorridos)
+    assert "primero vuelve a 0°" in _describe(op, now=101.0, angulo_actual=None)["etapa"]
+
+
+def test_retilt_with_unknown_angle_plans_for_the_worst_case(runner):
+    runner._angulo, runner._angulo_epoch = None, 1
+    assert runner.plan_inclinar(1, 5.0).movimiento_s == 2.0 * (10 + 5)
+
+
+def test_tilt_from_zero_goes_straight(runner):
+    p = runner.plan_inclinar(1, 5.0)
+    assert not p.pasa_por_cero
+    assert _describe(started(p), now=101.0, angulo_actual=None)["etapa"] == "Inclinando a 5°"
 
 
 def test_other_epoch_starts_from_zero(runner):

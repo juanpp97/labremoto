@@ -25,7 +25,13 @@ lease_settings = LeaseSettings.from_env()
 app = Flask(__name__)
 # En producción frontend y API comparten dominio (proxy de Apache): CORS_ORIGINS puede
 # restringirse o dejarse vacío. El default "*" mantiene el desarrollo local funcionando.
-CORS(app, origins=config("CORS_ORIGINS", default="*", cast=Csv()))
+# Retry-After (423 de /resource/acquire) no es un header "simple": sin exponerlo, un
+# cliente de otro origen no puede leerlo.
+CORS(
+    app,
+    origins=config("CORS_ORIGINS", default="*", cast=Csv()),
+    expose_headers=["Retry-After"],
+)
 app.config["JWT_SECRET_KEY"] = config("JWT_KEY")
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(seconds=lease_settings.jwt_lifetime)
 app.config['SQLALCHEMY_DATABASE_URI'] = config("DATABASE_URI")
@@ -74,12 +80,16 @@ setup_resource(
         "LEASE_LOCK_FILE", default=os.path.join(tempfile.gettempdir(), "labrem-lease.lock")
     ),
 )
-# El firmware no informa el ángulo: el avance se estima con los segundos por grado medidos.
+# El firmware no informa el ángulo: el avance se estima con tiempos medidos en el prototipo
+# (unos 4,5 s fijos + 1 s por grado, al subir y al bajar).
 operations = OperationRunner(
     LR,
-    segundos_por_grado=config("BASE_SEGUNDOS_POR_GRADO", default=2.0, cast=float),
+    segundos_por_grado=config("BASE_SEGUNDOS_POR_GRADO", default=1.0, cast=float),
+    margen_s=config("BASE_MARGEN_S", default=4.5, cast=float),
     poll=config("BASE_POLL_S", default=1.0, cast=float),
 )
+# /healthz responde 503 si se pierde la conexión con el broker MQTT.
+app.extensions.setdefault("health_checks", {})["mqtt"] = LR.mqttConectado
 app.register_blueprint(create_hardware_blueprint(LR, operations=operations))
 
 if __name__ == '__main__':

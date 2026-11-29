@@ -24,7 +24,7 @@ class HardwareController:
     después de que empezó el safe_state de la sesión.
     """
 
-    def __init__(self, driver: HardwareDriver, safe_state_lock_timeout: float = 60.0):
+    def __init__(self, driver: HardwareDriver, safe_state_lock_timeout: float = 90.0):
         self._driver = driver
         self._safe_state_lock_timeout = safe_state_lock_timeout
         self._io_lock = threading.Lock()

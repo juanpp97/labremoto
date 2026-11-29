@@ -38,12 +38,18 @@
     "attributeBackgroundColorEven": "#f8fafc"
   },
   "flowchart": {
-    "diagramPadding": 24
+    "diagramPadding": 24,
+    "useMaxWidth": false
   },
   "state": {
-    "diagramPadding": 24
+    "diagramPadding": 24,
+    "useMaxWidth": false
   },
   "er": {
-    "diagramPadding": 24
+    "diagramPadding": 24,
+    "useMaxWidth": false
+  },
+  "sequence": {
+    "useMaxWidth": false
   }
 }

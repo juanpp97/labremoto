@@ -3,6 +3,7 @@ import time
 
 import pytest
 
+from hardware.operations import STATE_HOMED
 from lease.models import LeaseState
 from tests.appkit import build_app, lease_headers, wait_until
 from tests.fakes import FakeReader
@@ -138,11 +139,11 @@ def test_commands_and_graphs_are_409_while_an_operation_is_running(env):
     env.lr.gate = threading.Event()  # la base queda "en movimiento"
     grant = env.acquire()
     assert call(env, "post", "/inclinar", grant, data={"angulo": "5"}).status_code == 202
-    for method, path in [
-        ("post", "/inclinar"), ("get", "/iniciar"), ("get", "/reiniciar"), ("get", "/grafica-sensores"),
-    ]:
+    for method, path in [("post", "/inclinar"), ("get", "/iniciar"), ("get", "/reiniciar")]:
         r = call(env, method, path, grant, data={"angulo": "3"})
         assert (r.status_code, r.get_json()["code"]) == (409, "E04"), path
+    # Los gráficos no tocan el hardware: se sirven aunque la base se esté moviendo.
+    assert call(env, "get", "/grafica-sensores", grant).status_code == 200
     assert estado(env, grant)["resultado"] == "en_curso"
     env.lr.gate.set()
     assert wait_result(env, grant)["resultado"] == "completada"
@@ -156,7 +157,7 @@ def test_estado_base_never_talks_to_the_base(env):
         body = estado(env, grant)
     assert body == {
         "operacion": None, "resultado": None, "fase": None, "fase_hace_s": None,
-        "angulo_estimado": 0.0, "mensaje": None,
+        "angulo_estimado": 0.0, "mensaje": None, "resultados": None,
     }
     assert env.lr.com5 == before
 
@@ -202,7 +203,8 @@ def test_estimate_uses_seconds_per_degree_and_last_known_angle(built):
     assert body["estimado_s"] == 23.0  # 3 s + 2 s/grado x 10 grados
     wait_result(env, grant)
     body = call(env, "post", "/inclinar", grant, data={"angulo": "4"}).get_json()
-    assert (body["desde"], body["estimado_s"]) == (10.0, 15.0)
+    # 10° → 4° pasa por 0°: 3 s + 2 s/grado x (10 + 4) grados
+    assert (body["desde"], body["estimado_s"]) == (10.0, 31.0)
 
 
 def test_new_lease_starts_from_zero_and_does_not_see_previous_operation(env):
@@ -236,18 +238,25 @@ def test_graphs_return_materialized_png(env, path, tag):
 
 
 # ---------------------------------------------------------- fencing por HTTP
-def test_lease_end_cancels_tracking_then_safe_state_runs(built):
-    env = built()
+def test_lease_end_waits_for_the_base_then_safe_state_runs(built):
+    env = built(async_reset=True)
     env.lr.gate = threading.Event()  # la base queda "en movimiento"
     grant = env.acquire()
     assert call(env, "get", "/iniciar", grant).status_code == 202
     assert env.ops.busy()
 
     r = env.client.post("/admin/resource/force-release", headers=env.jwt("admin"))
-    assert r.status_code == 200
-    # El seguimiento se corta, libera el io_lock y recién ahí corre safe_state.
+    assert r.status_code == 200  # responde sin esperar al hardware
+    assert wait_until(lambda: env.manager.status().state is LeaseState.RESETTING)
+    # Mientras la base se mueve, su estado no es confiable: el seguimiento continúa y
+    # safe_state espera el io_lock.
+    time.sleep(0.1)
+    assert env.ops.busy()
+    assert env.driver.safe_state_calls == 1  # solo el de arranque
+
+    env.lr.gate.set()  # la base termina su movimiento
     assert wait_until(lambda: not env.ops.busy())
-    assert env.ops._op.resultado == "cancelada"
+    assert env.ops._op.resultado == "completada"
     assert wait_until(lambda: env.manager.status().state is LeaseState.FREE)
     assert env.driver.safe_state_calls == 2
 
@@ -422,3 +431,156 @@ def test_camera_retries_when_the_device_fails_to_open(built):
     r, _ = _open_stream(env, grant)
     r.close()
     assert len(attempts) >= 2
+
+
+# ------------------------------------------- robustez frente al prototipo real
+def test_graphs_are_409_e05_without_valid_measurements(env):
+    env.lr.resultado = {"estado": "invalidos", "motivo": "Algún sensor de barrera no registró el paso del móvil.", "fuente": None}
+    grant = env.acquire()
+    r = call(env, "get", "/grafica-sensores", grant)
+    assert r.status_code == 409
+    assert r.get_json() == {"msg": "Algún sensor de barrera no registró el paso del móvil.", "code": "E05"}
+
+
+def test_iniciar_opens_and_closes_the_measurement_capture(env):
+    grant = env.acquire()
+    call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    wait_result(env, grant)
+    assert env.lr.experimentos == 0  # inclinar no abre la captura
+    call(env, "get", "/iniciar", grant)
+    assert env.lr.experimentos == 1
+    wait_result(env, grant)
+    assert env.lr.experimento_activo is False
+
+
+def test_capture_is_closed_even_if_iniciar_times_out(built):
+    env = built(operations_options={"segundos_por_grado": 0.0, "margen_s": 0.01, "margen_limite_s": 0.05,
+                                    "experimento_s": 0.0})
+    env.lr.gate = threading.Event()  # la base nunca termina
+    grant = env.acquire()
+    call(env, "get", "/iniciar", grant)
+    assert wait_result(env, grant)["resultado"] == "timeout"
+    assert env.lr.experimento_activo is False
+
+
+def test_command_without_mqtt_is_503_e06(env):
+    env.lr.mqtt_ok = False
+    grant = env.acquire()
+    r = call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    assert (r.status_code, r.get_json()) == (503, {"msg": "Sin comunicación con la base", "code": "E06"})
+    assert env.lr.calls == []
+
+
+def test_losing_mqtt_during_an_operation_ends_it_as_error(env):
+    env.lr.gate = threading.Event()
+    grant = env.acquire()
+    call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    env.lr.mqtt_ok = False
+    final = wait_result(env, grant)
+    assert final["resultado"] == "error"
+    assert "MQTT" in final["mensaje"]
+
+
+def test_stale_target_state_is_never_taken_as_confirmation(built):
+    env = built(operations_options={"confirmacion_min_s": 0.0})
+    grant = env.acquire()
+    env.lr.estado_ts = time.monotonic()  # "Base lista" llegó ANTES del comando
+    env.lr.silent = True  # y la base no vuelve a responder
+    call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    time.sleep(0.05)
+    body = estado(env, grant)
+    assert body["resultado"] == "en_curso"  # el objetivo viejo no confirma
+    assert body["fase"] == "Base lista" and body["fase_desde_comando"] is False
+    env.lr.silent = False
+    final = wait_result(env, grant)
+    assert final["resultado"] == "completada" and final["fase_desde_comando"] is True
+
+
+def test_etapa_ignores_false_homed_state_while_tilting(env):
+    # El firmware responde "Exp Reiniciado" mientras la rampa sube (com3).
+    env.lr.scripts["ang"] = [STATE_HOMED] * 10_000
+    grant = env.acquire()
+    call(env, "post", "/inclinar", grant, data={"angulo": "5"})
+    deadline = time.monotonic() + 2
+    body = estado(env, grant)
+    while body["fase"] != STATE_HOMED and time.monotonic() < deadline:
+        time.sleep(0.01)
+        body = estado(env, grant)
+    assert body["resultado"] == "en_curso"
+    assert body["fase"] == STATE_HOMED  # dato crudo, se mantiene para diagnóstico
+    assert body["etapa"] == "Inclinando a 5°"
+    env.lr.pending = ["Base lista"]
+    final = wait_result(env, grant)
+    assert final["resultado"] == "completada" and final["etapa"] == "Base lista"
+
+
+def test_etapa_of_an_experiment_follows_the_return(env):
+    grant = env.acquire()
+    assert call(env, "get", "/iniciar", grant).status_code == 202
+    final = wait_result(env, grant)
+    assert final["resultado"] == "completada" and final["etapa"] == STATE_HOMED
+
+
+def test_healthz_is_degraded_when_a_registered_check_fails(env):
+    env.app.extensions.setdefault("health_checks", {})["mqtt"] = lambda: False
+    r = env.client.get("/healthz")
+    assert r.status_code == 503
+    assert r.get_json()["status"] == "degraded"
+    assert r.get_json()["checks"] == {"mqtt": False}
+    env.app.extensions["health_checks"]["mqtt"] = lambda: True
+    r = env.client.get("/healthz")
+    assert (r.status_code, r.get_json()["status"], r.get_json()["checks"]) == (200, "ok", {"mqtt": True})
+
+
+# --------------------------------------------- resultados lo antes posible
+def test_iniciar_reports_results_and_advances_the_capture_on_every_poll(env):
+    grant = env.acquire()
+    r = call(env, "get", "/iniciar", grant)
+    assert r.get_json()["resultados"] == "pendientes"
+    final = wait_result(env, grant)
+    assert final["resultados"] == "listos"
+    # avanzarExperimento recibe cada estado leído, en orden.
+    assert "Reiniciando Exp" in env.lr.avances
+    assert env.lr.avances.index("Reiniciando Exp") < env.lr.avances.index("Exp Reiniciado")
+
+
+def test_results_field_is_only_for_the_session_that_started_the_experiment(env):
+    first = env.acquire("alice")
+    call(env, "get", "/iniciar", first)
+    wait_result(env, first)
+    env.client.post("/resource/release", headers=lease_headers(first))
+    second = env.acquire("bob")
+    assert estado(env, second)["resultados"] is None
+    call(env, "post", "/inclinar", second, data={"angulo": "5"})
+    assert wait_result(env, second)["resultados"] is None
+
+
+def test_graphs_are_served_while_the_ramp_is_still_returning(env):
+    env.lr.gate = threading.Event()  # la rampa sigue volviendo
+    grant = env.acquire()
+    call(env, "get", "/iniciar", grant)
+    assert call(env, "get", "/grafica-sensores", grant).status_code == 409  # pendientes
+    env.lr.resultado = {"estado": "listos", "motivo": None, "fuente": "barreras"}  # llegaron los datos
+    r = call(env, "get", "/grafica-sensores", grant)
+    assert r.status_code == 200 and r.mimetype == "image/png"
+    assert estado(env, grant)["resultado"] == "en_curso"
+    assert estado(env, grant)["resultados"] == "listos"
+
+
+def test_iniciar_ignores_homed_state_until_the_ramp_was_seen_returning(built):
+    env = built(operations_options={"confirmacion_min_s": 0.0})
+    # La base informa "Exp Reiniciado" sin haber pasado por "Reiniciando Exp".
+    env.lr.scripts["com1"] = ["Exp Reiniciado", "Exp Reiniciado", "Reiniciando Exp", "Exp Reiniciado"]
+    grant = env.acquire()
+    call(env, "get", "/iniciar", grant)
+    final = wait_result(env, grant)
+    assert final["resultado"] == "completada"
+    assert env.lr.avances[:2] == ["Exp Reiniciado", "Exp Reiniciado"]  # no confirmó ahí
+    assert env.lr.avances[-1] == "Exp Reiniciado" and "Reiniciando Exp" in env.lr.avances
+
+
+@pytest.mark.parametrize("angulo", ["10.5", "15"])
+def test_angles_above_10_are_rejected(env, angulo):
+    grant = env.acquire()
+    r = call(env, "post", "/inclinar", grant, data={"angulo": angulo})
+    assert (r.status_code, r.get_json()["code"]) == (400, "E02")

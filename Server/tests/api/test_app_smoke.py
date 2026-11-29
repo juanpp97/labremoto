@@ -171,3 +171,23 @@ def test_is_admin_denies_when_the_database_fails(real_app, monkeypatch):
     monkeypatch.setattr(module.directory, "lookup", boom)
     with module.app.app_context():
         assert module.directory.is_admin("root") is False
+
+
+def test_busy_response_exposes_retry_after_to_other_origins(real_app):
+    module, _, _ = real_app
+    client = module.app.test_client()
+    origin = {"Origin": "http://localhost:5173"}
+    alice = {"Authorization": "Bearer " + login(client, "alice").get_json()["token"], **origin}
+    root = {"Authorization": "Bearer " + login(client, "root").get_json()["token"], **origin}
+    client.post("/resource/acquire", headers=alice)
+    r = client.post("/resource/acquire", headers=root)
+    assert r.status_code == 423
+    assert "Retry-After" in r.headers
+    assert "retry-after" in r.headers.get("Access-Control-Expose-Headers", "").lower()
+
+
+def test_jwt_errors_use_the_documented_codes(real_app):
+    client = real_app[0].app.test_client()
+    assert client.post("/resource/acquire").get_json()["code"] == "F00"
+    r = client.post("/resource/acquire", headers={"Authorization": "Bearer jwt.invalido.xxx"})
+    assert (r.status_code, r.get_json()["code"]) == (401, "F02")

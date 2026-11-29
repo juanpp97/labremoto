@@ -7,11 +7,13 @@ estado conocido. GET /estado-base solo lee ese estado: no habla con la base.
 
 Mientras una operación está en curso:
   - ningún otro comando ni gráfico entra al hardware (409 E04),
-  - si el lease termina, el seguimiento se corta enseguida y libera el io_lock para
-    que safe_state lleve la base a 0 (la base termina su movimiento por su cuenta).
+  - si el lease termina, el seguimiento CONTINÚA hasta que la base confirme (o venza el
+    límite) y recién entonces libera el io_lock para safe_state. El estado que informa la
+    base no es confiable mientras se mueve (durante com3 responde "Exp Reiniciado" con la
+    rampa subiendo): safe_state no puede decidir con la base en movimiento.
 
 El firmware no informa el ángulo real: el avance es una estimación por tiempo
-(`segundos_por_grado`). Solo la fase (texto de com5) es un dato real.
+(`margen_s` + `segundos_por_grado` x grados). Solo la fase (texto de com5) es un dato real.
 """
 import logging
 import threading
@@ -24,13 +26,13 @@ logger = logging.getLogger("hardware.operations")
 EN_CURSO = "en_curso"
 COMPLETADA = "completada"
 TIMEOUT = "timeout"
-CANCELADA = "cancelada"
 ERROR = "error"
 
 STATE_TILTED = "Base lista"
 STATE_HOMED = "Exp Reiniciado"
+STATE_RETURNING = "Reiniciando Exp"
 
-MAX_ANGLE = 15.0
+MAX_ANGLE = 10.0
 PROGRESS_CAP = 0.95  # la barra no llega a 100 % hasta que la base confirma
 
 
@@ -40,6 +42,10 @@ class OperationBusy(Exception):
 
 class BaseNotReady(Exception):
     """La base no está lista para recibir comandos."""
+
+
+class BaseSinConexion(Exception):
+    """No hay comunicación MQTT con la base."""
 
 
 @dataclass
@@ -55,6 +61,12 @@ class Plan:
     movimiento_s: float
     estimado_s: float
     limite_s: float
+    preparar: Optional[Callable[[], None]] = None  # antes de publicar el comando
+    en_consulta: Optional[Callable[[str], None]] = None  # tras cada com5, con el estado leído
+    al_terminar: Optional[Callable[[], None]] = None  # al terminar, con cualquier resultado
+    # Estado que tiene que llegar (después del comando) antes de aceptar el objetivo.
+    requiere_previo: Optional[str] = None
+    pasa_por_cero: bool = False  # inclinar con la base inclinada: baja a 0° y vuelve a subir
 
 
 @dataclass
@@ -65,8 +77,10 @@ class _Op:
     inicio: Optional[float] = None  # momento en que se publicó el comando
     fin: Optional[float] = None
     fase: Optional[str] = None
-    fase_ts: Optional[float] = None
+    fase_ts: Optional[float] = None  # cuándo llegó ese estado desde la base
+    fase_desde_comando: bool = False  # llegó algún estado después de publicar el comando
     vio_intermedio: bool = False
+    vio_previo: bool = False
     mensaje: Optional[str] = None
     started: threading.Event = field(default_factory=threading.Event)
     start_error: Optional[BaseException] = None
@@ -76,8 +90,8 @@ class OperationRunner:
     def __init__(
         self,
         lr,
-        segundos_por_grado: float = 2.0,
-        margen_s: float = 3.0,
+        segundos_por_grado: float = 1.0,
+        margen_s: float = 4.5,
         experimento_s: float = 6.0,
         poll: float = 1.0,
         confirmacion_min_s: float = 2.0,
@@ -105,28 +119,44 @@ class OperationRunner:
         # corre safe_state (base a 0): en una época nueva se parte de 0.
         self._angulo: Optional[float] = 0.0
         self._angulo_epoch: Optional[int] = None
+        self._experimento_epoch: Optional[int] = None  # sesión del último /iniciar
 
     # ------------------------------------------------------------------ planes
-    def _plan(self, nombre, comando, objetivo, desde, hasta, espera_s) -> Plan:
-        delta = abs(hasta - desde) if desde is not None else MAX_ANGLE
+    def _plan(self, nombre, comando, objetivo, desde, hasta, espera_s, **extra) -> Plan:
+        if extra.get("pasa_por_cero"):
+            # Recorre desde → 0 → hasta (desconocido: peor caso, desde el máximo).
+            delta = (desde if desde is not None else MAX_ANGLE) + hasta
+        else:
+            delta = abs(hasta - desde) if desde is not None else MAX_ANGLE
         movimiento = self._spd * delta
         estimado = self._margen + espera_s + movimiento
         limite = estimado * self._factor_limite + self._margen_limite
-        return Plan(nombre, comando, objetivo, desde, hasta, espera_s, movimiento, estimado, limite)
+        return Plan(
+            nombre, comando, objetivo, desde, hasta, espera_s, movimiento, estimado, limite, **extra
+        )
 
     def plan_inclinar(self, epoch: int, angulo: float) -> Plan:
         lr = self._lr
+        desde = self._angulo_en(epoch)
+        # Con la base ya inclinada, el firmware primero vuelve a 0° y después sube al
+        # ángulo nuevo: tarda (desde + hasta) grados, no |hasta - desde|.
         return self._plan(
             "inclinar", lambda: lr.enviarInclinacion(angulo), STATE_TILTED,
-            self._angulo_en(epoch), angulo, 0.0,
+            desde, angulo, 0.0, pasa_por_cero=desde is None or desde > 0,
         )
 
     def plan_iniciar(self, epoch: int) -> Plan:
         lr = self._lr
-        # com1 suelta el móvil y después la rampa vuelve sola a 0.
+        # com1 suelta el móvil y después la rampa vuelve sola a 0. Las mediciones solo se
+        # aceptan durante esta operación (al reiniciar, el firmware manda tiempos basura) y
+        # se calculan apenas están (avanzarExperimento), sin esperar a que la rampa llegue.
+        # "Exp Reiniciado" cuenta solo después de "Reiniciando Exp": la base puede informar
+        # ese estado sin que la rampa haya vuelto.
         return self._plan(
             "iniciar", lambda: lr.enviarComando("com1"), STATE_HOMED,
             self._angulo_en(epoch), 0.0, self._experimento,
+            preparar=lr.prepararExperimento, en_consulta=lr.avanzarExperimento,
+            al_terminar=lr.finalizarExperimento, requiere_previo=STATE_RETURNING,
         )
 
     def plan_reiniciar(self, epoch: int) -> Plan:
@@ -146,6 +176,11 @@ class OperationRunner:
         return self._angulo
 
     # ------------------------------------------------------------------ inicio
+    def experimento_de(self, epoch: int) -> bool:
+        """True si la sesión `epoch` inició un experimento."""
+        with self._lock:
+            return self._experimento_epoch == epoch
+
     def busy(self) -> bool:
         with self._lock:
             return self._op is not None and self._op.resultado == EN_CURSO
@@ -153,8 +188,8 @@ class OperationRunner:
     def start(self, run, lease, still_current: Callable[[], bool], plan: Plan) -> None:
         """Arranca la operación y vuelve cuando el comando ya se publicó.
 
-        `run` es HardwareController.run. Lanza OperationBusy, BaseNotReady o lo que
-        lance `run` antes de publicar (p. ej. LeaseRevoked).
+        `run` es HardwareController.run. Lanza OperationBusy, BaseSinConexion, BaseNotReady
+        o lo que lance `run` antes de publicar (p. ej. LeaseRevoked).
         """
         op = _Op(plan=plan, epoch=lease.epoch)
         with self._lock:
@@ -182,7 +217,7 @@ class OperationRunner:
     def _body(self, run, lease, still_current, op: _Op) -> None:
         try:
             run(lease, lambda: self._execute(op, still_current))
-        except BaseException as e:  # noqa: BLE001 - se informa por la API
+        except Exception as e:  # se informa por la API
             if not op.started.is_set():
                 op.start_error = e
                 op.started.set()
@@ -190,36 +225,76 @@ class OperationRunner:
             logger.exception("operación %s falló", op.plan.nombre)
             self._finish(op, ERROR, "Error de comunicación con la base")
 
+    def _mqtt_ok(self) -> bool:
+        check = getattr(self._lr, "mqttConectado", None)
+        return check() if check is not None else True
+
     def _execute(self, op: _Op, still_current) -> None:
         lr = self._lr
+        if not self._mqtt_ok():
+            op.start_error = BaseSinConexion()
+            op.started.set()
+            return
         if not lr.consultarEstado():
             op.start_error = BaseNotReady()
             op.started.set()
             return
-        op.plan.comando()
+        if op.plan.preparar is not None:
+            op.plan.preparar()
+        try:
+            op.plan.comando()
+        except Exception:
+            if op.plan.al_terminar is not None:
+                op.plan.al_terminar()  # no dejar abierta la captura del experimento
+            raise
         with self._lock:
             op.inicio = self._now()
+            if op.plan.nombre == "iniciar":
+                self._experimento_epoch = op.epoch
         op.started.set()
         self._track(op, still_current)
 
     # ------------------------------------------------------------- seguimiento
     def _track(self, op: _Op, still_current) -> None:
         lr, objetivo = self._lr, op.plan.objetivo
+        avisado = False
         while True:
-            if not still_current():
-                self._finish(op, CANCELADA, "La sesión terminó durante la operación")
+            if not avisado and not still_current():
+                # No se corta: la base sigue moviéndose y su estado no es confiable hasta
+                # que termine. safe_state espera a que esta operación libere el io_lock.
+                logger.info("la sesión terminó durante %s; se espera la confirmación", op.plan.nombre)
+                avisado = True
+            if not self._mqtt_ok():
+                self._finish(op, ERROR, "Sin comunicación con la base (MQTT)")
                 return
             t0 = self._now()
             llego = lr.consultarEstado(objetivo)  # publica com5 y lee la respuesta
             estado = lr.estado_base
+            recibido = getattr(lr, "estado_ts", None)  # cuándo llegó ese estado
             with self._lock:
-                op.fase, op.fase_ts = estado, self._now()
-                if estado != objetivo:
-                    op.vio_intermedio = True
-                transcurrido = op.fase_ts - op.inicio
-                # Una respuesta vieja podría traer el estado objetivo de antes del
-                # comando: se exige ver un estado intermedio o un mínimo de tiempo.
-                confirmado = llego and (op.vio_intermedio or transcurrido >= self._confirmacion_min)
+                now = self._now()
+                nuevo = recibido is None or recibido >= op.inicio
+                op.fase, op.fase_ts = estado, (recibido if recibido is not None else now)
+                if nuevo:
+                    op.fase_desde_comando = True
+                    if estado != objetivo:
+                        op.vio_intermedio = True
+                    if estado == op.plan.requiere_previo:
+                        op.vio_previo = True
+                transcurrido = now - op.inicio
+                # El estado objetivo tiene que haber llegado DESPUÉS del comando, y además
+                # haberse visto un estado intermedio o pasado un mínimo de tiempo: una
+                # respuesta vieja podría traer el objetivo de antes del comando.
+                confirmado = llego and nuevo and (
+                    op.vio_intermedio or transcurrido >= self._confirmacion_min
+                )
+                if op.plan.requiere_previo is not None and not op.vio_previo:
+                    confirmado = False
+            if op.plan.en_consulta is not None:
+                try:
+                    op.plan.en_consulta(estado)
+                except Exception:
+                    logger.exception("error al avanzar la operación %s", op.plan.nombre)
             if confirmado:
                 self._finish(op, COMPLETADA, None)
                 return
@@ -229,6 +304,11 @@ class OperationRunner:
             self._sleep(max(0.0, self._poll - (self._now() - t0)))
 
     def _finish(self, op: _Op, resultado: str, mensaje: Optional[str]) -> None:
+        if op.plan.al_terminar is not None:
+            try:
+                op.plan.al_terminar()
+            except Exception:
+                logger.exception("error al cerrar la operación %s", op.plan.nombre)
         with self._lock:
             op.resultado, op.mensaje, op.fin = resultado, mensaje, self._now()
             if self._op is op:
@@ -254,13 +334,37 @@ class OperationRunner:
             return _describe(op, now, angulo)
 
 
+def _etapa(op: _Op) -> str:
+    """Qué está haciendo la base, según la operación y no el texto crudo de com5.
+
+    Mientras la rampa se mueve el firmware puede responder estados falsos (por ejemplo
+    "Exp Reiniciado" durante com3), así que no sirven para mostrarle al usuario.
+    """
+    p = op.plan
+    if op.resultado == COMPLETADA:
+        return p.objetivo
+    if op.resultado != EN_CURSO:
+        return op.mensaje or op.resultado
+    if op.inicio is None:
+        return "Esperando el hardware"
+    if p.nombre == "inclinar":
+        if p.pasa_por_cero:
+            return f"Inclinando a {p.hasta:g}° (primero vuelve a 0°)"
+        return f"Inclinando a {p.hasta:g}°"
+    if p.nombre == "iniciar":
+        return "Volviendo a 0°" if op.vio_previo else "Experimento en curso"
+    return "Volviendo a 0°"
+
+
 def _describe(op: _Op, now: float, angulo_actual: Optional[float]) -> dict:
     p = op.plan
     base = {
         "operacion": p.nombre,
         "resultado": op.resultado,
+        "etapa": _etapa(op),
         "fase": op.fase,
-        "fase_hace_s": round(now - op.fase_ts, 1) if op.fase_ts is not None else None,
+        "fase_hace_s": round(max(0.0, now - op.fase_ts), 1) if op.fase_ts is not None else None,
+        "fase_desde_comando": op.fase_desde_comando,
         "desde": p.desde,
         "hasta": p.hasta,
         "estimado_s": round(p.estimado_s, 1),
@@ -293,4 +397,7 @@ def _angulo_estimado(p: Plan, transcurrido: float) -> Optional[float]:
         return p.hasta
     frac = (transcurrido - p.espera_s) / p.movimiento_s
     frac = max(0.0, min(PROGRESS_CAP, frac))
+    if p.pasa_por_cero:
+        recorrido = frac * (p.desde + p.hasta)
+        return p.desde - recorrido if recorrido < p.desde else recorrido - p.desde
     return p.desde + (p.hasta - p.desde) * frac

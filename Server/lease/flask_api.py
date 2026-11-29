@@ -116,12 +116,24 @@ def history():
 
 @health_bp.get("/healthz")
 def healthz():
-    """Salud del servicio: 503 solo si el hardware quedó en FAULT (para monitoreo)."""
+    """Salud del servicio (para monitoreo).
+
+    503 si el hardware quedó en FAULT, o si falla alguna verificación registrada en
+    app.extensions["health_checks"] ({nombre: callable -> bool}; p. ej. la conexión MQTT).
+    """
     state = _manager().status().state
     recorder = current_app.extensions.get("lease_history")
     fault = state is LeaseState.FAULT
+    checks = {}
+    for name, check in current_app.extensions.get("health_checks", {}).items():
+        try:
+            checks[name] = bool(check())
+        except Exception:
+            current_app.logger.exception("falló la verificación de salud %s", name)
+            checks[name] = False
+    degraded = not all(checks.values())
     body = {
-        "status": "fault" if fault else "ok",
+        "status": "fault" if fault else ("degraded" if degraded else "ok"),
         "lease_state": state.value,
         "history": (
             {"pending": recorder.pending_count, "dropped": recorder.dropped_count}
@@ -129,7 +141,9 @@ def healthz():
             else None
         ),
     }
-    return jsonify(body), (503 if fault else 200)
+    if checks:
+        body["checks"] = checks
+    return jsonify(body), (503 if fault or degraded else 200)
 
 
 def register_error_handlers(app):

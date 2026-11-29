@@ -1,4 +1,5 @@
 import threading
+import time
 
 import numpy as np
 
@@ -74,14 +75,43 @@ class RoutesLabRem(FakeLabRem):
         self.connected = False
         self.Ang = 0
         self.publish_error = None  # excepción a lanzar al publicar
+        self.estado_ts = None  # cuándo "llegó" el último estado (como LabRem.estado_ts)
+        self.mqtt_ok = True
+        self.silent = False  # True: la base no responde a com5
+        self.experimento_activo = False
+        self.experimentos = 0  # veces que se preparó la captura
+        self.avances = []  # estados con que se llamó avanzarExperimento
+        self.resultado = {"estado": "listos", "motivo": None, "fuente": "barreras"}
 
     def conectar(self):  # equivale a LabRem.conectar() (broker MQTT)
         self.connected = True
 
+    def mqttConectado(self):
+        return self.mqtt_ok
+
+    def prepararExperimento(self):
+        self.experimentos += 1
+        self.experimento_activo = True
+        self.resultado = {"estado": "pendientes", "motivo": "El experimento todavía no terminó.", "fuente": None}
+
+    def avanzarExperimento(self, estado=None):
+        self.avances.append(estado)
+
+    def finalizarExperimento(self, espera_max=0):
+        self.experimento_activo = False
+        if self.resultado["estado"] == "pendientes":
+            self.resultado = {"estado": "listos", "motivo": None, "fuente": "barreras"}
+
+    def resultadosExperimento(self):
+        return dict(self.resultado)
+
     def consultarEstado(self, target=0):
         self.com5 += 1
+        if self.silent:  # la base no responde: estado_base y estado_ts quedan como estaban
+            return super().consultarEstado(target)
         if self.pending and (self.gate is None or self.gate.is_set()):
             self.estado_base = self.pending.pop(0)
+        self.estado_ts = time.monotonic()  # la base responde a cada com5
         return super().consultarEstado(target)
 
     def _publish(self, name, script):
@@ -93,7 +123,7 @@ class RoutesLabRem(FakeLabRem):
 
     def validarAngulo(self, angulo):
         ang = float(angulo)
-        if ang > 15 or ang < 0:
+        if ang > 10 or ang < 0:
             raise self.AnguloInvalidoError("Ángulo Inválido")
         return ang
 

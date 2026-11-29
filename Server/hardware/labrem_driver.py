@@ -55,8 +55,9 @@ class LabRemDriver:
         if not self._wait_for(lr.consultarEstado, self._ready_wait):
             logger.warning("safe_state: la base no quedó lista en %ss", self._ready_wait)
             return False
-        if lr.estado_base == STATE_HOMED:
-            return True  # ya está en 0; idempotente
+        # com4 SIEMPRE, aunque la base diga "Exp Reiniciado": el firmware informa ese
+        # estado también durante el posicionamiento (com3), con la rampa inclinada.
+        # Desde 0° el com4 termina enseguida, así que es idempotente en la práctica.
         try:
             res = lr.enviarComandoBM(
                 lr.topic_comandos_cin, "com4", self._command_timeout, target=STATE_HOMED

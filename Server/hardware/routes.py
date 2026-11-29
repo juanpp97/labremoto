@@ -3,7 +3,7 @@ from flask import Blueprint, Response, current_app, jsonify, request
 from lease.flask_api import lease_required
 
 from .camera import CameraHub
-from .operations import BaseNotReady, OperationBusy, OperationRunner
+from .operations import BaseNotReady, BaseSinConexion, OperationBusy, OperationRunner
 
 
 def _default_reader_factory():
@@ -40,11 +40,6 @@ def create_hardware_blueprint(
     def _busy():
         return jsonify(msg="Hay una operación en curso", code="E04"), 409
 
-    def _run(lease, op):
-        if ops.busy():
-            return _busy()
-        return _hardware().run(lease, op)
-
     def _start(lease, make_plan):
         manager = current_app.extensions["lease_manager"]
         epoch = lease.epoch
@@ -56,7 +51,18 @@ def create_hardware_blueprint(
             return _busy()
         except BaseNotReady:
             return jsonify(msg="La base no está lista", code="E01"), 400
-        return jsonify(ops.snapshot(epoch)), 202
+        except BaseSinConexion:
+            return jsonify(msg="Sin comunicación con la base", code="E06"), 503
+        return jsonify(_estado(epoch)), 202
+
+    def _estado(epoch):
+        snap = ops.snapshot(epoch)
+        # Estado de los resultados del experimento de ESTA sesión (para pedir los gráficos
+        # apenas estén listos, aunque la rampa todavía esté volviendo).
+        snap["resultados"] = (
+            lr.resultadosExperimento()["estado"] if ops.experimento_de(epoch) else None
+        )
+        return snap
 
     @bp.post("/inclinar")
     @lease_required
@@ -83,16 +89,17 @@ def create_hardware_blueprint(
     @lease_required
     def estado_base(lease):
         # Solo lee el último estado conocido: no publica com5.
-        return jsonify(ops.snapshot(lease.epoch))
+        return jsonify(_estado(lease.epoch))
 
     def _add_graph(rule, endpoint, func_name):
         @lease_required
         def view(lease):
-            # Los gráficos son generadores: se materializan dentro del op para que
-            # corran bajo el io_lock y con el lease verificado.
-            data = _run(lease, lambda: b"".join(getattr(lr, func_name)()))
-            if not isinstance(data, bytes):
-                return data  # 409: hay una operación en curso
+            # Los gráficos no tocan el hardware: se dibujan desde el resultado ya calculado
+            # (inmutable), así que no esperan el io_lock ni a que termine una operación.
+            resultado = lr.resultadosExperimento()
+            if resultado["estado"] != "listos":
+                return jsonify(msg=resultado["motivo"], code="E05"), 409
+            data = b"".join(getattr(lr, func_name)())
             return Response(data, mimetype="image/png")
 
         bp.add_url_rule(rule, endpoint, view)
